@@ -1,0 +1,786 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Microflows } from "@mendix/extensions-api";
+import { bezierPoints, buildGraph, rectAt, useLabels } from "../src/core/graph";
+import { fixLayout } from "../src/core/layout";
+import { lintFlowDocument } from "../src/core/lint";
+import { DEFAULT_SETTINGS } from "../src/core/settings";
+import { FlowBuilder } from "./fixtures";
+
+const settings = { ...DEFAULT_SETTINGS, arrowLength: 50, decisionArrowLength: 50, tolerance: 2, variableLabelGap: 20 };
+
+function assertNoOverlaps(mf: Microflows.Microflow) {
+    const nodes = [...buildGraph(mf).nodes.values()];
+    for (const a of nodes) {
+        for (const b of nodes) {
+            if (a === b || a.container !== b.container) continue;
+            const r = rectAt(a.obj, a.obj.relativeMiddlePoint);
+            const s = rectAt(b.obj, b.obj.relativeMiddlePoint);
+            const overlap = r.left < s.right && s.left < r.right && r.top < s.bottom && s.top < r.bottom;
+            assert.ok(!overlap, `${a.obj.$ID} overlaps ${b.obj.$ID}`);
+        }
+    }
+}
+
+test("lays out a messy happy path left to right with 50px arrows", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const a1 = b.activity(400, 170);
+    const a2 = b.activity(130, 300);
+    const end = b.end(-50, 20);
+    b.flow(start, a1, { origin: 2, destination: 0 });
+    b.flow(a1, a2);
+    b.flow(a2, end);
+    const mf = b.build();
+
+    const result = fixLayout(mf, settings);
+
+    assert.deepEqual(lintFlowDocument(mf, settings), []);
+    assert.deepEqual(start.relativeMiddlePoint, { x: 0, y: 0 }, "start event stays where it is");
+    assert.deepEqual(a1.relativeMiddlePoint, { x: 120, y: 0 });
+    assert.deepEqual(a2.relativeMiddlePoint, { x: 290, y: 0 });
+    assert.deepEqual(end.relativeMiddlePoint, { x: 410, y: 0 });
+    assert.equal(result.movedObjects, 3);
+    assert.deepEqual(result.warnings, []);
+    for (const flow of mf.flows) {
+        assert.deepEqual((flow.line as Microflows.OrthogonalPath).segmentPositions, [], "stale routing is cleared");
+    }
+});
+
+test("error handlers both go down, the second one lower when the first one's branch is in the way", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const a1 = b.activity(500, 500);
+    const a2 = b.activity(900, 500);
+    const end = b.end(1200, 500);
+    const log1 = b.activity(10, 610); // drawn somewhere below the row
+    const err1 = b.end(20, 620);
+    const log2 = b.activity(30, 630);
+    const err2 = b.end(40, 640);
+    b.flow(start, a1);
+    b.flow(a1, a2);
+    b.flow(a2, end);
+    const e1 = b.flow(a1, log1, { errorHandler: true });
+    b.flow(log1, err1);
+    const e2 = b.flow(a2, log2, { errorHandler: true });
+    b.flow(log2, err2);
+    const mf = b.build();
+
+    const result = fixLayout(mf, settings);
+
+    assertNoOverlaps(mf);
+    assert.deepEqual(result.warnings, []);
+    // a2's branch is laid out first (deepest first) and takes the row below; a1's branch runs into it there, so it goes
+    // further down instead of up. Only that longer arrow is reported.
+    const directions = [e1, e2].map(f => (f.originConnectionIndex === 2 ? "down" : "up"));
+    assert.deepEqual(directions, ["down", "down"]);
+    assert.ok(log1.relativeMiddlePoint.y > log2.relativeMiddlePoint.y, "a1's branch sits below a2's");
+    const findings = lintFlowDocument(mf, settings);
+    assert.deepEqual(findings.map(v => v.elementId), [e1.$ID]);
+    assert.match(findings[0].message, /^Error handler flow is \d+px long/);
+});
+
+test("false branch goes down and rejoins straight up into the merge", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const split = b.decision(100, 100);
+    const merge = b.merge(200, 0);
+    const a = b.activity(50, 300);
+    const c = b.activity(60, 400);
+    const end = b.end(300, 0);
+    b.flow(start, split);
+    b.flow(split, merge, { caseValue: "true" });
+    const falseFlow = b.flow(split, a, { caseValue: "false" });
+    b.flow(a, c);
+    const rejoin = b.flow(c, merge);
+    b.flow(merge, end);
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    assert.deepEqual(lintFlowDocument(mf, settings), []);
+    assertNoOverlaps(mf);
+    assert.equal(a.relativeMiddlePoint.x, split.relativeMiddlePoint.x, "branch starts straight below the decision");
+    assert.ok(a.relativeMiddlePoint.y > split.relativeMiddlePoint.y);
+    assert.deepEqual([falseFlow.originConnectionIndex, falseFlow.destinationConnectionIndex], [2, 0]);
+    assert.equal(merge.relativeMiddlePoint.x, c.relativeMiddlePoint.x, "merge is straight above the branch's last object");
+    assert.equal(merge.relativeMiddlePoint.y, split.relativeMiddlePoint.y, "and stays on the main row");
+    assert.deepEqual([rejoin.originConnectionIndex, rejoin.destinationConnectionIndex], [0, 2], "rejoins straight up");
+    assert.equal(end.relativeMiddlePoint.x - 10 - (merge.relativeMiddlePoint.x + 20), 50);
+});
+
+test("enumeration outcomes keep their offset from the decision", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const split = b.decision(500, 500);
+    const red = b.activity(700, 400); // offset (200, -100)
+    b.flow(start, split);
+    b.flow(split, red, { caseValue: "Red", origin: 0, destination: 3 });
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    assert.deepEqual(split.relativeMiddlePoint, { x: 90, y: 0 });
+    assert.deepEqual(red.relativeMiddlePoint, { x: 290, y: -100 });
+});
+
+test("loop contents are laid out and the loop is sized tightly around them", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const loop = b.loop(300, 0, 500, 300);
+    const inner = loop.objectCollection.objects;
+    const i1 = b.activity(100, 200, inner);
+    const i2 = b.activity(400, 370, inner);
+    const end = b.end(1000, 50);
+    b.flow(start, loop);
+    b.flow(i1, i2);
+    b.flow(loop, end);
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    assert.deepEqual(lintFlowDocument(mf, settings), []);
+    // Iterator label "IteratorOrder" (13 x 7 = 91px wide) centered on the icon at x 45: the zone ends at 90.5.
+    // Contents go beside it (8px margin) with 20px padding: i1 left 98.5, i2 right 98.5 + 290, top 20.
+    assert.deepEqual(i1.relativeMiddlePoint, { x: 159, y: 50 });
+    assert.deepEqual(i2.relativeMiddlePoint, { x: 329, y: 50 });
+    assert.deepEqual(loop.size, { width: 409, height: 100 });
+    assert.deepEqual(loop.relativeMiddlePoint, { x: Math.round(10 + 50 + 409 / 2), y: 0 });
+});
+
+test("bezier control vectors follow the new connection sides", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const act = b.activity(500, 0);
+    const errorEnd = b.end(800, 0); // drawn to the right of the activity
+    const happy = b.flow(start, act, { bezier: true });
+    const error = b.flow(act, errorEnd, { errorHandler: true, bezier: true });
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    // Error end is placed straight below: activity bottom 30, gap 50, end top 80.
+    assert.deepEqual([error.originConnectionIndex, error.destinationConnectionIndex], [2, 0]);
+    const errorLine = error.line as Microflows.BezierCurve;
+    // Same lengths Studio Pro uses: 30 at activities, 15 at events, decisions and merges.
+    assert.deepEqual(errorLine.originControlVector, { width: 0, height: 30 }, "leaves the bottom going down");
+    assert.deepEqual(errorLine.destinationControlVector, { width: 0, height: -15 }, "enters the top from above");
+    const happyLine = happy.line as Microflows.BezierCurve;
+    assert.deepEqual(happyLine.originControlVector, { width: 15, height: 0 });
+    assert.deepEqual(happyLine.destinationControlVector, { width: -30, height: 0 });
+});
+
+test("merge fed only by unhappy and enum flows goes straight below the nearest false flow", () => {
+    // Shape of a real flow: two decisions whose `false` flows, an enum outcome and a nested decision's `false`
+    // all end in one merge.
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const found = b.decision(100, 0);
+    const deviceType = b.decision(300, 0);
+    const page = b.activity(500, 0);
+    const notUse = b.decision(300, 120);
+    const merge = b.merge(300, 250);
+    const after = b.activity(500, 250);
+    const end = b.end(700, 250);
+    b.flow(start, found);
+    b.flow(found, deviceType, { caseValue: "true" });
+    b.flow(found, merge, { caseValue: "false", origin: 2, destination: 3 });
+    b.flow(deviceType, page, { caseValue: "OPERATOR" });
+    b.flow(deviceType, notUse, { caseValue: "TAKTCLOCK", origin: 2, destination: 0 });
+    const empty = b.flow(deviceType, merge, { caseValue: "(empty)", origin: 2, destination: 3, bezier: true });
+    const emptyLine = JSON.stringify(empty.line);
+    const notUseFalse = b.flow(notUse, merge, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(merge, after);
+    b.flow(after, end);
+    const mf = b.build();
+
+    const result = fixLayout(mf, settings);
+
+    assert.deepEqual(result.warnings, []);
+    assert.deepEqual(lintFlowDocument(mf, settings), []);
+    assertNoOverlaps(mf);
+    assert.equal(merge.relativeMiddlePoint.x, notUse.relativeMiddlePoint.x, "straight below the nested decision");
+    assert.equal(merge.relativeMiddlePoint.y - 20 - (notUse.relativeMiddlePoint.y + 30), 50, "with one arrow length in between");
+    assert.deepEqual([notUseFalse.originConnectionIndex, notUseFalse.destinationConnectionIndex], [2, 0]);
+    assert.deepEqual([empty.originConnectionIndex, empty.destinationConnectionIndex], [2, 3], "enum outcome keeps its sides");
+    assert.equal(JSON.stringify(empty.line), emptyLine, "and its curve");
+});
+
+test("a merge joins the error path's row and its false flow is straightened by pushing the decision right", () => {
+    // Shape of a real flow: an activity's error path rejoins after the next decision, whose `false` flow joins too,
+    // and an earlier merge collecting `false` flows continues into the same merge.
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const check = b.decision(100, 0);
+    const call = b.activity(300, 0);
+    const success = b.decision(500, 0);
+    const done = b.activity(700, 0);
+    const end = b.end(900, 0);
+    const log = b.activity(300, 100);
+    const cleanup = b.activity(300, 200);
+    const errorMerge = b.merge(500, 100);
+    const notify = b.activity(700, 100);
+    const errorEnd = b.end(900, 100);
+    const checkMerge = b.merge(100, 300);
+    b.flow(start, check);
+    b.flow(check, call, { caseValue: "true" });
+    b.flow(check, checkMerge, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(call, success);
+    b.flow(call, log, { errorHandler: true, origin: 2, destination: 0 });
+    b.flow(log, cleanup, { origin: 2, destination: 0 });
+    b.flow(cleanup, errorMerge);
+    b.flow(success, done, { caseValue: "true" });
+    const successFalse = b.flow(success, errorMerge, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(done, end);
+    b.flow(checkMerge, errorMerge);
+    b.flow(errorMerge, notify);
+    b.flow(notify, errorEnd);
+    const mf = b.build();
+
+    const result = fixLayout(mf, settings);
+
+    assert.deepEqual(result.warnings, []);
+    assert.deepEqual(lintFlowDocument(mf, settings), []);
+    assertNoOverlaps(mf);
+    assert.equal(log.relativeMiddlePoint.x, call.relativeMiddlePoint.x, "error path starts below the activity");
+    assert.equal(cleanup.relativeMiddlePoint.y, log.relativeMiddlePoint.y, "and continues to the right");
+    assert.equal(errorMerge.relativeMiddlePoint.y, cleanup.relativeMiddlePoint.y, "merge joins the error path's row");
+    assert.equal(errorMerge.relativeMiddlePoint.x, success.relativeMiddlePoint.x, "straight below the decision");
+    assert.deepEqual([successFalse.originConnectionIndex, successFalse.destinationConnectionIndex], [2, 0]);
+    assert.ok(checkMerge.relativeMiddlePoint.y - 20 >= log.relativeMiddlePoint.y + 30 + 50, "earlier merge drops below the error path");
+});
+
+test("merges in a nested false branch line up like a hand-drawn layout", () => {
+    // Shape of a real flow: the second decision's `false` branch runs through a third decision whose `true` rejoins
+    // the main row and whose `false` sinks to a bottom row, where it meets the first decision's `false`.
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const pending = b.decision(100, 0);
+    const disable = b.decision(250, 0);
+    const mainMerge = b.merge(450, 0);
+    const update = b.activity(600, 0);
+    const endMerge = b.merge(750, 0);
+    const end = b.end(850, 0);
+    const check = b.activity(250, 100);
+    const producing = b.decision(450, 100);
+    const message = b.activity(450, 200);
+    const messageMerge = b.merge(450, 300);
+    const pendingMerge = b.merge(100, 300);
+    b.flow(start, pending);
+    b.flow(pending, disable, { caseValue: "true" });
+    b.flow(pending, pendingMerge, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(disable, mainMerge, { caseValue: "true" });
+    b.flow(disable, check, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(check, producing);
+    const producingTrue = b.flow(producing, mainMerge, { caseValue: "true", origin: 0, destination: 2 });
+    b.flow(producing, message, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(message, messageMerge, { origin: 2, destination: 0 });
+    b.flow(pendingMerge, messageMerge);
+    b.flow(messageMerge, endMerge, { origin: 1, destination: 2 });
+    b.flow(mainMerge, update);
+    b.flow(update, endMerge);
+    b.flow(endMerge, end);
+    const mf = b.build();
+
+    const result = fixLayout(mf, settings);
+
+    assert.deepEqual(result.warnings, []);
+    assert.deepEqual(lintFlowDocument(mf, settings), []);
+    assertNoOverlaps(mf);
+    assert.equal(mainMerge.relativeMiddlePoint.y, start.relativeMiddlePoint.y, "main merge stays on the main row");
+    assert.equal(mainMerge.relativeMiddlePoint.x, producing.relativeMiddlePoint.x, "straight above the nested decision");
+    assert.deepEqual([producingTrue.originConnectionIndex, producingTrue.destinationConnectionIndex], [0, 2]);
+    assert.equal(endMerge.relativeMiddlePoint.y, start.relativeMiddlePoint.y, "end merge stays on the main row");
+    assert.equal(pendingMerge.relativeMiddlePoint.x, pending.relativeMiddlePoint.x, "first false drops straight down");
+    assert.equal(messageMerge.relativeMiddlePoint.x, message.relativeMiddlePoint.x, "message drops straight into its merge");
+    assert.equal(pendingMerge.relativeMiddlePoint.y, messageMerge.relativeMiddlePoint.y, "bottom merges share a row");
+    assert.ok(pendingMerge.relativeMiddlePoint.y > message.relativeMiddlePoint.y, "below the message");
+});
+
+test("a short false branch ends straight below its one object", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const split = b.decision(200, 0);
+    const next = b.activity(400, 0);
+    const end = b.end(600, 0);
+    const message = b.activity(300, 200);
+    const messageEnd = b.end(500, 200); // drawn to the right
+    b.flow(start, split);
+    b.flow(split, next, { caseValue: "true" });
+    b.flow(next, end);
+    b.flow(split, message, { caseValue: "false", origin: 2, destination: 0 });
+    const last = b.flow(message, messageEnd);
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    assert.deepEqual(lintFlowDocument(mf, settings), []);
+    assert.equal(message.relativeMiddlePoint.x, split.relativeMiddlePoint.x);
+    assert.equal(messageEnd.relativeMiddlePoint.x, message.relativeMiddlePoint.x, "end event straight below");
+    assert.equal(messageEnd.relativeMiddlePoint.y - 10 - (message.relativeMiddlePoint.y + 30), 50);
+    assert.deepEqual([last.originConnectionIndex, last.destinationConnectionIndex], [2, 0]);
+});
+
+test("branches below an activity's variable name leave room for the label", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const retrieve = b.retrieve(200, 0);
+    const plain = b.activity(400, 0);
+    const end = b.end(600, 0);
+    const retrieveError = b.end(200, 50);
+    const plainError = b.end(400, 50);
+    b.flow(start, retrieve);
+    b.flow(retrieve, plain);
+    b.flow(plain, end);
+    b.flow(retrieve, retrieveError, { errorHandler: true, origin: 2, destination: 0 });
+    b.flow(plain, plainError, { errorHandler: true, origin: 2, destination: 0 });
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    assert.deepEqual(lintFlowDocument(mf, settings), []);
+    const gapBelow = (activity: { relativeMiddlePoint: { y: number } }, event: { relativeMiddlePoint: { y: number } }) =>
+        event.relativeMiddlePoint.y - 10 - (activity.relativeMiddlePoint.y + 30);
+    assert.equal(gapBelow(plain, plainError), 50, "plain activity: one arrow length");
+    assert.equal(gapBelow(retrieve, retrieveError), 70, "retrieve: one arrow length below its 20px label");
+});
+
+test("long variable names lengthen the arrows on either side by what sticks out", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const retrieve = b.retrieve(200, 0);
+    (retrieve.action as unknown as { outputVariableName: string }).outputVariableName = "NewDH_PurchaseOrderPackage"; // 26 chars ~ 182px > 120
+    const next = b.retrieve(400, 0); // "Device" fits inside its box
+    const end = b.end(600, 0);
+    b.flow(start, retrieve);
+    b.flow(retrieve, next);
+    b.flow(next, end);
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    assert.deepEqual(lintFlowDocument(mf, settings), []);
+    const overflow = (26 * 7 - 120) / 2; // 31px on each side, with the default text estimate
+    const gap = (a: { relativeMiddlePoint: { x: number } }, aw: number, z: { relativeMiddlePoint: { x: number } }, zw: number) =>
+        z.relativeMiddlePoint.x - zw / 2 - (a.relativeMiddlePoint.x + aw / 2);
+    assert.equal(gap(start, 20, retrieve, 120), 50 + overflow, "arrow into it");
+    assert.equal(gap(retrieve, 120, next, 120), 50 + overflow, "arrow out of it");
+    assert.equal(gap(next, 120, end, 20), 50, "short name: plain arrow");
+});
+
+test("annotations attached to an object move along with it", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const act = b.activity(400, 300);
+    const end = b.end(700, 300);
+    const note = b.annotation(400, 200); // 100 above the activity
+    const loose = b.annotation(-300, -300);
+    b.flow(start, act);
+    b.flow(act, end);
+    b.annotationFlow(note, act);
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    assert.deepEqual(note.relativeMiddlePoint, { x: act.relativeMiddlePoint.x, y: act.relativeMiddlePoint.y - 100 });
+    assert.deepEqual(loose.relativeMiddlePoint, { x: -300, y: -300 }, "free annotations stay");
+});
+
+test("an end event's return value label keeps clear of the label before it", () => {
+    // Shape of FOC_DH_PurchaseOrderPackage: create an object, then return it.
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const create = b.retrieve(200, 0);
+    (create.action as unknown as { outputVariableName: string }).outputVariableName = "NewDH_PurchaseOrderPackage";
+    const end = b.end(400, 0);
+    Object.assign(end, { returnValue: "$NewDH_PurchaseOrderPackage" });
+    b.flow(start, create);
+    b.flow(create, end);
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    assert.deepEqual(lintFlowDocument(mf, settings), []);
+    // Estimated label widths: 26 * 7 = 182 under the activity, 27 * 7 = 189 under the end event.
+    const createLabelRight = create.relativeMiddlePoint.x + 182 / 2;
+    const endLabelLeft = end.relativeMiddlePoint.x - 189 / 2;
+    assert.ok(Math.abs(endLabelLeft - createLabelRight - 50) <= 1, "labels one arrow length apart (positions are rounded)");
+});
+
+test("a loop drawn far too large shrinks to fit its contents", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const loop = b.loop(600, 0, 1200, 600);
+    const inner = loop.objectCollection.objects;
+    const only = b.activity(600, 300, inner);
+    const end = b.end(1400, 0);
+    b.flow(start, loop);
+    b.flow(loop, end);
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    assert.ok(only);
+    assert.ok(loop.size.width < 300 && loop.size.height < 120, JSON.stringify(loop.size));
+    assert.deepEqual(lintFlowDocument(mf, settings), []);
+});
+
+test("an if/else whose branches meet in a merge is not stretched apart", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const isNew = b.decision(150, 0);
+    const a1 = b.activity(300, 0);
+    const a2 = b.activity(450, 0);
+    const a3 = b.activity(600, 0);
+    const merge = b.merge(750, 0);
+    const after = b.activity(900, 0);
+    const end = b.end(1050, 0);
+    b.flow(start, isNew);
+    b.flow(isNew, a1, { caseValue: "true" });
+    b.flow(a1, a2);
+    b.flow(a2, a3);
+    b.flow(a3, merge);
+    b.flow(isNew, merge, { caseValue: "false", origin: 2, destination: 2 });
+    b.flow(merge, after);
+    b.flow(after, end);
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    assert.deepEqual(lintFlowDocument(mf, settings), []);
+    assertNoOverlaps(mf);
+    const order = [start, isNew, a1, a2, a3, merge, after, end].map(o => o.relativeMiddlePoint.x);
+    assert.deepEqual(order, [...order].sort((x, y) => x - y), "everything stays in order from left to right");
+    assert.equal(isNew.relativeMiddlePoint.x, 90, "the decision keeps a plain arrow from the start");
+    assert.equal(merge.relativeMiddlePoint.y, 0, "the merge stays on the main row after the true branch");
+});
+
+test("arrows leaving a decision are longer than arrows leaving an action", () => {
+    const mixed = { ...settings, arrowLength: 20, decisionArrowLength: 36 };
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const act = b.activity(200, 0);
+    const split = b.decision(400, 0);
+    const next = b.activity(600, 0);
+    const end = b.end(800, 0);
+    const falseEnd = b.end(400, 200);
+    const error = b.end(200, 200);
+    b.flow(start, act);
+    b.flow(act, split);
+    b.flow(split, next, { caseValue: "true" });
+    b.flow(next, end);
+    b.flow(split, falseEnd, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(act, error, { errorHandler: true, origin: 2, destination: 0 });
+    const mf = b.build();
+
+    fixLayout(mf, mixed);
+
+    assert.deepEqual(lintFlowDocument(mf, mixed), []);
+    const right = (o: { relativeMiddlePoint: { x: number } }, w: number) => o.relativeMiddlePoint.x + w / 2;
+    const left = (o: { relativeMiddlePoint: { x: number } }, w: number) => o.relativeMiddlePoint.x - w / 2;
+    assert.equal(left(act, 120) - right(start, 20), 20, "start event -> action");
+    assert.equal(left(split, 60) - right(act, 120), 20, "action -> decision");
+    assert.equal(left(next, 120) - right(split, 60), 36, "decision -> action");
+    assert.equal(left(end, 20) - right(next, 120), 20, "action -> end");
+    assert.equal(falseEnd.relativeMiddlePoint.y - 10 - 30, 36, "false outcome down");
+    assert.equal(error.relativeMiddlePoint.y - 10 - 30, 20, "error handler down from an action");
+});
+
+test("curved arrows follow the planned route instead of cutting across", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const split = b.decision(100, 0);
+    const a1 = b.activity(250, 0);
+    const merge = b.merge(400, 0);
+    const end = b.end(500, 0);
+    const log = b.activity(100, 150);
+    const log2 = b.activity(250, 150);
+    const log3 = b.activity(400, 150);
+    b.flow(start, split, { bezier: true });
+    b.flow(split, a1, { caseValue: "true", bezier: true });
+    b.flow(a1, merge, { bezier: true });
+    b.flow(split, log, { caseValue: "false", origin: 2, destination: 0, bezier: true });
+    b.flow(log, log2, { bezier: true });
+    b.flow(log2, log3, { bezier: true });
+    const rejoin = b.flow(log3, merge, { bezier: true });
+    b.flow(merge, end, { bezier: true });
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    assert.deepEqual(lintFlowDocument(mf, settings), []);
+    const line = rejoin.line as Microflows.BezierCurve;
+    if (rejoin.originConnectionIndex === 1) {
+        // Leaves log3's right side and enters the merge from below: both control points on the corner under the merge.
+        const from = { x: log3.relativeMiddlePoint.x + 60, y: log3.relativeMiddlePoint.y };
+        const to = { x: merge.relativeMiddlePoint.x, y: merge.relativeMiddlePoint.y + 20 };
+        assert.deepEqual(line.originControlVector, { width: Math.round(to.x - from.x), height: 0 });
+        assert.deepEqual(line.destinationControlVector, { width: 0, height: Math.round(from.y - to.y) });
+    } else {
+        // The merge ended up straight above log3: a plain vertical arrow with Studio Pro's own short vectors.
+        assert.deepEqual(line.originControlVector, { width: 0, height: -30 });
+        assert.deepEqual(line.destinationControlVector, { width: 0, height: 15 });
+    }
+});
+
+test("a branch that rejoins after a tall loop runs below the loop, not through it", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const split = b.decision(100, 0);
+    const loop = b.loop(400, 0, 300, 260); // reaches 130 below the row
+    const inner = b.activity(100, 130, loop.objectCollection.objects);
+    const merge = b.merge(700, 0);
+    const end = b.end(800, 0);
+    const branch = b.activity(100, 150);
+    b.flow(start, split, { bezier: true });
+    b.flow(split, loop, { caseValue: "true", bezier: true });
+    b.flow(loop, merge, { bezier: true });
+    b.flow(split, branch, { caseValue: "false", origin: 2, destination: 0, bezier: true });
+    const rejoin = b.flow(branch, merge, { bezier: true });
+    b.flow(merge, end, { bezier: true });
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    assert.ok(inner);
+    const messages = lintFlowDocument(mf, settings).map(v => v.message);
+    assert.ok(!messages.some(m => m.includes("runs through")), messages.join("; "));
+    const loopBottom = loop.relativeMiddlePoint.y + loop.size.height / 2;
+    assert.ok(branch.relativeMiddlePoint.y >= loopBottom + 50, "branch row an arrow length below the loop");
+    assert.deepEqual([rejoin.originConnectionIndex, rejoin.destinationConnectionIndex], [1, 2], "right along the row, then up");
+});
+
+test("a variable label at the bottom of a loop keeps the padding to the loop's border", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const loop = b.loop(300, 0, 600, 400);
+    const retrieve = b.retrieve(300, 200, loop.objectCollection.objects); // shows "Device" underneath
+    const end = b.end(800, 0);
+    b.flow(start, loop);
+    b.flow(loop, end);
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    // The drawn label: 7px gap, 21px name line (no type known here) below the activity, then the 20px loop padding.
+    const labelBottom = retrieve.relativeMiddlePoint.y + 30 + 7 + 21;
+    assert.equal(loop.size.height - labelBottom, 20);
+});
+
+test("annotations inside a loop stay within its border, unless that setting is off", () => {
+    const build = () => {
+        const b = new FlowBuilder();
+        const start = b.start(0, 0);
+        const loop = b.loop(400, 0, 600, 400);
+        const inner = loop.objectCollection.objects;
+        const act = b.activity(150, 100, inner);
+        const note = b.annotation(150, 300, inner); // free annotation well below the activity
+        const end = b.end(900, 0);
+        b.flow(start, loop);
+        b.flow(loop, end);
+        return { mf: b.build(), loop, act, note };
+    };
+
+    const kept = build();
+    fixLayout(kept.mf, { ...settings, keepAnnotationsInLoops: true });
+    const noteBottom = kept.note.relativeMiddlePoint.y + 25;
+    assert.equal(kept.loop.size.height - noteBottom, 20, "loop grows to hold the annotation, with padding");
+    assert.equal(kept.note.relativeMiddlePoint.y - kept.act.relativeMiddlePoint.y, 200, "annotation keeps its offset to the contents");
+
+    const loose = build();
+    fixLayout(loose.mf, { ...settings, keepAnnotationsInLoops: false });
+    assert.ok(loose.loop.size.height < kept.loop.size.height, "without the setting the loop only fits its activities");
+});
+
+test("a false branch goes further down rather than up when only a neighbour's label is in the way", () => {
+    // Shape of DSS_ProducedElementCount: a retrieve with a wide two-line label right before the decision.
+    const mixed = { ...settings, arrowLength: 20, decisionArrowLength: 36 };
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const retrieve = b.retrieve(150, 0);
+    const split = b.decision(300, 0);
+    const next = b.activity(450, 0);
+    const end = b.end(600, 0);
+    const create = b.activity(300, 120);
+    const createEnd = b.end(300, 250);
+    b.flow(start, retrieve);
+    b.flow(retrieve, split);
+    b.flow(split, next, { caseValue: "true" });
+    b.flow(next, end);
+    const falseFlow = b.flow(split, create, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(create, createEnd, { origin: 2, destination: 0 });
+    const mf = b.build();
+
+    useLabels(obj => (obj === retrieve ? { name: "ProducedElementCountList", type: "List of ProducedElementCount" } : undefined));
+    try {
+        fixLayout(mf, mixed);
+    } finally {
+        useLabels();
+    }
+
+    assert.deepEqual([falseFlow.originConnectionIndex, falseFlow.destinationConnectionIndex], [2, 0], "the false flow goes down");
+    assert.ok(create.relativeMiddlePoint.y > split.relativeMiddlePoint.y);
+    assertNoOverlaps(mf);
+});
+
+test("a U-shaped false flow passes below an error branch instead of crossing it", () => {
+    // Shape from a screenshot: the false outcome rejoins the merge after the true path from below (bottom to bottom),
+    // while the activity on the true path has an error handler going down to a log message.
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const split = b.decision(100, 0);
+    const call = b.activity(300, 0);
+    const merge = b.merge(500, 0);
+    const end = b.end(600, 0);
+    const log = b.activity(300, 120);
+    const errorEnd = b.end(450, 120);
+    b.flow(start, split, { bezier: true });
+    b.flow(split, call, { caseValue: "true", bezier: true });
+    b.flow(call, merge, { bezier: true });
+    b.flow(call, log, { errorHandler: true, origin: 2, destination: 0, bezier: true });
+    b.flow(log, errorEnd, { bezier: true });
+    const falseFlow = b.flow(split, merge, { caseValue: "false", origin: 2, destination: 2, bezier: true });
+    b.flow(merge, end, { bezier: true });
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    const messages = lintFlowDocument(mf, settings).map(v => v.message);
+    assert.ok(!messages.some(m => m.includes("runs through")), messages.join("; "));
+    const graph = buildGraph(mf);
+    const curve = bezierPoints(falseFlow, graph.nodes.get(falseFlow.origin)!.obj, graph.nodes.get(falseFlow.destination)!.obj);
+    const logBottom = log.relativeMiddlePoint.y + 30;
+    const underLog = curve.filter(p => Math.abs(p.x - log.relativeMiddlePoint.x) <= 60);
+    assert.ok(underLog.length > 0 && underLog.every(p => p.y > logBottom), "the curve passes below the log message, not between it and its activity");
+});
+
+test("with fixing the happy path off, a decision's false outcome keeps the sides it was drawn with", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const split = b.decision(100, 0);
+    const call = b.activity(300, 0);
+    const merge = b.merge(500, 0);
+    const end = b.end(600, 0);
+    const log = b.activity(300, 120);
+    const errorEnd = b.end(450, 120);
+    b.flow(start, split, { bezier: true });
+    b.flow(split, call, { caseValue: "true", bezier: true });
+    b.flow(call, merge, { bezier: true });
+    const error = b.flow(call, log, { errorHandler: true, origin: 2, destination: 0, bezier: true });
+    b.flow(log, errorEnd, { bezier: true });
+    const falseFlow = b.flow(split, merge, { caseValue: "false", origin: 2, destination: 2, bezier: true });
+    const falseLine = JSON.stringify(falseFlow.line);
+    b.flow(merge, end, { bezier: true });
+    const mf = b.build();
+
+    fixLayout(mf, { ...settings, fixHappyPath: false });
+
+    assert.ok(falseLine);
+    assert.deepEqual([falseFlow.originConnectionIndex, falseFlow.destinationConnectionIndex], [2, 2], "the sides it was drawn with");
+    assert.deepEqual([error.originConnectionIndex, error.destinationConnectionIndex], [2, 0], "an error handler (not a decision) is still tidied");
+});
+test("a branch drawn upward goes down when there is room, but stays up rather than taking a long detour", () => {
+    const build = () => {
+        // Two decisions close together; the second one's false branch takes the space below the first one.
+        const b = new FlowBuilder();
+        const start = b.start(0, 0);
+        const first = b.decision(150, 0);
+        const second = b.decision(260, 0);
+        const end = b.end(400, 0);
+        const firstBranch = b.activity(150, -200); // drawn above the row
+        const firstEnd = b.end(300, -200);
+        const secondBranch = b.activity(260, 200);
+        const secondEnd = b.end(400, 200);
+        b.flow(start, first);
+        b.flow(first, second, { caseValue: "true" });
+        b.flow(second, end, { caseValue: "true" });
+        const up = b.flow(first, firstBranch, { caseValue: "false", origin: 0, destination: 2 });
+        b.flow(firstBranch, firstEnd);
+        b.flow(second, secondBranch, { caseValue: "false", origin: 2, destination: 0 });
+        b.flow(secondBranch, secondEnd);
+        return { mf: b.build(), up, first, firstBranch };
+    };
+    const shortArrows = { ...settings, shortBranchActions: 0 };
+
+    const crowded = build();
+    fixLayout(crowded.mf, shortArrows);
+    assert.deepEqual([crowded.up.originConnectionIndex, crowded.up.destinationConnectionIndex], [0, 2], "below is taken: it stays up");
+    assert.equal(crowded.first.relativeMiddlePoint.y - 30 - (crowded.firstBranch.relativeMiddlePoint.y + 30), 50);
+
+    // On its own, the same upward branch has room below and goes down.
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const split = b.decision(150, 0);
+    const next = b.end(300, 0);
+    const branch = b.activity(150, -200);
+    const branchEnd = b.end(300, -200);
+    b.flow(start, split);
+    b.flow(split, next, { caseValue: "true" });
+    const flow = b.flow(split, branch, { caseValue: "false", origin: 0, destination: 2 });
+    b.flow(branch, branchEnd);
+    fixLayout(b.build(), shortArrows);
+    assert.deepEqual([flow.originConnectionIndex, flow.destinationConnectionIndex], [2, 0], "room below: it goes down");
+});
+test("with fixing the happy path off, a decision's true outcome keeps its drawn direction at the arrow length", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const act = b.activity(300, 40); // messy, still gets laid out
+    const split = b.decision(520, -10);
+    const yes = b.activity(600, 150); // the developer drew the true outcome down-right of the decision
+    const end = b.end(800, 150);
+    const fail = b.end(900, 400);
+    b.flow(start, act);
+    b.flow(act, split);
+    const trueFlow = b.flow(split, yes, { caseValue: "true", origin: 2, destination: 3, bezier: true });
+    const trueLine = JSON.stringify(trueFlow.line);
+    b.flow(yes, end);
+    b.flow(split, fail, { caseValue: "false", origin: 0, destination: 3 });
+    const mf = b.build();
+
+    fixLayout(mf, { ...settings, fixHappyPath: false });
+
+    assert.deepEqual(act.relativeMiddlePoint, { x: 120, y: 0 }, "an action is still laid out on the row");
+    assert.equal(split.relativeMiddlePoint.y, 0, "so is the decision");
+    // Drawn leaving the decision's bottom: straight below it, one (decision) arrow length away.
+    assert.equal(yes.relativeMiddlePoint.x, split.relativeMiddlePoint.x);
+    assert.equal(yes.relativeMiddlePoint.y - 30 - (split.relativeMiddlePoint.y + 30), 50);
+    assert.deepEqual([trueFlow.originConnectionIndex, trueFlow.destinationConnectionIndex], [2, 3], "the arrow keeps its sides");
+    assert.ok(trueLine);
+    assert.equal(end.relativeMiddlePoint.y, yes.relativeMiddlePoint.y, "what follows the true outcome continues to the right of it");
+
+    const on = new FlowBuilder();
+    const s2 = on.start(0, 0);
+    const d2 = on.decision(200, 0);
+    const y2 = on.activity(300, 150);
+    on.flow(s2, d2);
+    on.flow(d2, y2, { caseValue: "true", origin: 2, destination: 3 });
+    fixLayout(on.build(), settings);
+    assert.equal(y2.relativeMiddlePoint.y, 0, "with the setting on, the true outcome is put in line");
+});
+
+test("a short false branch stands straight below its decision, end event included", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const split = b.decision(200, 0);
+    const next = b.activity(400, 0);
+    const end = b.end(600, 0);
+    const a1 = b.activity(300, 200);
+    const a2 = b.activity(450, 200);
+    const a3 = b.activity(600, 200);
+    const branchEnd = b.end(750, 200);
+    b.flow(start, split);
+    b.flow(split, next, { caseValue: "true" });
+    b.flow(next, end);
+    b.flow(split, a1, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(a1, a2);
+    b.flow(a2, a3);
+    b.flow(a3, branchEnd);
+    const mf = b.build();
+    const three = { ...settings, shortBranchActions: 3 };
+
+    fixLayout(mf, three);
+
+    for (const o of [a1, a2, a3, branchEnd]) assert.equal(o.relativeMiddlePoint.x, split.relativeMiddlePoint.x, "in one column under the decision");
+    assert.ok(a1.relativeMiddlePoint.y < a2.relativeMiddlePoint.y && a2.relativeMiddlePoint.y < a3.relativeMiddlePoint.y && a3.relativeMiddlePoint.y < branchEnd.relativeMiddlePoint.y);
+    assert.deepEqual(lintFlowDocument(mf, three), []);
+});

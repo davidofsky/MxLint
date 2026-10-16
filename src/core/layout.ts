@@ -1,0 +1,933 @@
+import type { Microflows, Primitives } from "@mendix/extensions-api";
+import {
+    attachPoint, BOTTOM, buildGraph, classify, drawnRect, FlowDocument, Graph, isBranchEnd, iteratorZone, isCustomCase, isFlowObject, isUnhappy, labelHeight, labelOverflow, labelRect, LEFT, MfObject, Point, rectAt, Rect,
+    RIGHT, ROOT, routeBetween, routeCrosses, SequenceFlow, SIDE_DIRECTIONS, spacingRect, TOP
+} from "./graph";
+import { arrowLengthFrom, Settings } from "./settings";
+
+export interface LayoutResult {
+    movedObjects: number;
+    warnings: string[];
+}
+
+/** How many extra rows (of one arrow length) below its preferred position a branch may be pushed before it goes up. */
+const MAX_EXTRA_ROWS = 12;
+/** Bezier control vector lengths Studio Pro itself uses. */
+const ACTIVITY_CONTROL_LENGTH = 30;
+const OTHER_CONTROL_LENGTH = 15;
+/**
+ * Merge placement costs, in pixels of line: a bend, a line through an object, going above the main input's row
+ * (unhappy paths go down unless they cannot), leaving the row of a happy main input (the flow continues on its row,
+ * even if a line into the merge then has to pass close to something), and each pixel away from the main input's row.
+ */
+const BEND_COST = 100;
+const CROSSING_COST = 1000;
+const ABOVE_COST = 500;
+const LEAVE_ROW_COST = 1500;
+const ROW_DRIFT_COST = 2;
+const MERGE = "Microflows$ExclusiveMerge";
+/** Placement attempts per canvas (or loop) before the layout stops searching; plenty for any real flow. */
+const MAX_ATTEMPTS = 20000;
+/** How close other objects may come to a variable name label. */
+const LABEL_MARGIN = 8;
+/** Space between a loop's border and its contents. */
+const LOOP_PADDING = 20;
+
+interface MergeInput {
+    flow: SequenceFlow;
+    origin: Point;
+    happy: boolean;
+    /** The origin's level, plus one for an unhappy or custom flow. */
+    level: number;
+}
+
+type Size = Primitives.Size;
+
+/**
+ * Lays out a microflow or nanoflow in place:
+ * the happy path runs left to right, error handlers and `false` outcomes go down (or up when down is taken),
+ * and every arrow gets the configured length where possible.
+ */
+export function fixLayout(doc: FlowDocument, settings: Settings): LayoutResult {
+    const graph = buildGraph(doc, settings.shortBranchActions);
+    const originalSizes = new Map(graph.loops.map(loop => [loop.$ID, { ...loop.size }]));
+    const warnings: string[] = [];
+    const positions = new Map<string, Point>();
+
+    // Inner loops first, so a loop's final size is known when its parent container is laid out.
+    for (const loop of graph.loops) {
+        layoutContainer(doc, graph, loop.$ID, settings, positions, warnings, loop);
+    }
+    layoutContainer(doc, graph, ROOT, settings, positions, warnings);
+
+    moveAttachedAnnotations(doc, graph, positions, originalSizes);
+
+    const moved = new Set<string>();
+    for (const [id, position] of positions) {
+        const obj = graph.nodes.get(id)!.obj;
+        if (obj.relativeMiddlePoint.x !== position.x || obj.relativeMiddlePoint.y !== position.y) {
+            obj.relativeMiddlePoint = position;
+            moved.add(id);
+        }
+    }
+    updateFlows(graph, settings, moved);
+    return { movedObjects: moved.size, warnings };
+}
+
+/**
+ * An annotation connected to an object moves along with it, keeping its offset on screen (also when the object is inside
+ * a loop and the annotation is not, as positions inside a loop are relative to the loop). Free annotations stay put.
+ */
+function moveAttachedAnnotations(
+    doc: FlowDocument,
+    graph: Graph,
+    positions: Map<string, Point>,
+    /** Loop sizes before layout, as loops are resized in place. */
+    originalSizes: Map<string, Size>
+) {
+    // Absolute position of an object, before (current model) or after (new positions, loop sizes already updated).
+    const absolute = (id: string, after: boolean): Point => {
+        const node = graph.nodes.get(id)!;
+        const own = (after && positions.get(id)) || node.obj.relativeMiddlePoint;
+        if (node.container === ROOT) return own;
+        const loop = graph.nodes.get(node.container)!.obj;
+        const loopCenter = absolute(loop.$ID, after);
+        const size = after ? loop.size : (originalSizes.get(loop.$ID) ?? loop.size);
+        return { x: loopCenter.x - size.width / 2 + own.x, y: loopCenter.y - size.height / 2 + own.y };
+    };
+    for (const flow of doc.flows) {
+        if (flow.$Type !== "Microflows$AnnotationFlow") continue;
+        for (const [annotationId, objectId] of [[flow.origin, flow.destination], [flow.destination, flow.origin]]) {
+            const annotation = graph.nodes.get(annotationId)?.obj;
+            if (annotation?.$Type !== "Microflows$Annotation" || !graph.nodes.has(objectId) || positions.has(annotationId)) continue;
+            const before = absolute(objectId, false);
+            const after = absolute(objectId, true);
+            positions.set(annotationId, {
+                x: annotation.relativeMiddlePoint.x + after.x - before.x,
+                y: annotation.relativeMiddlePoint.y + after.y - before.y
+            });
+        }
+    }
+}
+
+
+/** Annotations inside a container, with the object in that container they are attached to (if any). */
+function annotationsIn(doc: FlowDocument, graph: Graph, containerId: string) {
+    return [...graph.nodes.values()]
+        .filter(n => n.container === containerId && n.obj.$Type === "Microflows$Annotation")
+        .map(({ obj: annotation }) => {
+            const flow = doc.flows.find(f => f.$Type === "Microflows$AnnotationFlow" && (f.origin === annotation.$ID || f.destination === annotation.$ID));
+            const otherId = flow ? (flow.origin === annotation.$ID ? flow.destination : flow.origin) : undefined;
+            const other = otherId ? graph.nodes.get(otherId) : undefined;
+            return { annotation, attachedTo: other?.container === containerId ? other.obj : undefined };
+        });
+}
+
+function layoutContainer(
+    doc: FlowDocument,
+    graph: Graph,
+    containerId: string,
+    settings: Settings,
+    positions: Map<string, Point>,
+    warnings: string[],
+    loop?: Microflows.LoopedActivity
+) {
+    const objects = [...graph.nodes.values()]
+        .filter(n => n.container === containerId && isFlowObject(n.obj))
+        .map(n => n.obj);
+    if (objects.length === 0) return;
+
+    const ids = new Set(objects.map(o => o.$ID));
+    const starts = objects
+        .filter(o =>
+            containerId === ROOT
+                ? o.$Type === "Microflows$StartEvent"
+                : !(graph.incoming.get(o.$ID) ?? []).some(f => ids.has(f.origin))
+        )
+        .sort((a, b) => a.relativeMiddlePoint.y - b.relativeMiddlePoint.y || a.relativeMiddlePoint.x - b.relativeMiddlePoint.x);
+
+    const placer = new Placer(graph, ids, settings);
+    placer.layoutAll(starts);
+
+    const unreached = objects.filter(o => !placer.placed.has(o.$ID));
+    for (const obj of unreached) placer.placed.set(obj.$ID, obj.relativeMiddlePoint);
+    if (unreached.length > 0) {
+        warnings.push(`${unreached.length} object(s) are not reachable from a start point and were not moved.`);
+    }
+    if (placer.forcedPlacements > 0) {
+        warnings.push(`${placer.forcedPlacements} branch(es) could not be placed without overlapping other objects.`);
+    }
+
+    if (loop) fitLoop(loop, objects, placer.placed, annotationsIn(doc, graph, containerId), settings.keepAnnotationsInLoops);
+
+    for (const [id, p] of placer.placed) positions.set(id, { x: Math.round(p.x), y: Math.round(p.y) });
+}
+
+/**
+ * Sizes a loop tightly around its contents: LOOP_PADDING on every side, with the contents either beside or below the
+ * iterator icon and its label at the top-left, whichever makes the smaller loop. Positions inside a loop are relative to
+ * its top-left corner. Annotations inside the loop keep their offset to the object they are attached to, or else to the
+ * contents; with `keepAnnotations` the loop is sized around them too, so they stay inside its border.
+ */
+function fitLoop(
+    loop: Microflows.LoopedActivity,
+    objects: Microflows.MicroflowObject[],
+    placed: Map<string, Point>,
+    annotations: { annotation: Microflows.MicroflowObject; attachedTo?: Microflows.MicroflowObject }[],
+    keepAnnotations: boolean
+) {
+    // Annotations first get their position next to the laid-out objects (before the loop's contents are shifted).
+    for (const { annotation, attachedTo } of annotations) {
+        const delta = attachedTo
+            ? { x: placed.get(attachedTo.$ID)!.x - attachedTo.relativeMiddlePoint.x, y: placed.get(attachedTo.$ID)!.y - attachedTo.relativeMiddlePoint.y }
+            : { x: 0, y: 0 };
+        placed.set(annotation.$ID, { x: annotation.relativeMiddlePoint.x + delta.x, y: annotation.relativeMiddlePoint.y + delta.y });
+    }
+
+    // The full drawn labels count here (not the arrow spacing setting), so text never touches the loop's border.
+    const inside = keepAnnotations ? [...objects, ...annotations.map(a => a.annotation)] : objects;
+    const content = boundingBox(inside.map(o => drawnRect(o, placed.get(o.$ID)!)));
+    const width = content.right - content.left;
+    const height = content.bottom - content.top;
+    const zone = iteratorZone(loop);
+    const beside = { left: zone.right + LABEL_MARGIN, top: LOOP_PADDING };
+    const below = { left: LOOP_PADDING, top: zone.bottom + LABEL_MARGIN };
+    const area = (corner: { left: number; top: number }) => (corner.left + width + LOOP_PADDING) * (corner.top + height + LOOP_PADDING);
+    const corner = area(beside) <= area(below) ? beside : below;
+
+    const shiftX = corner.left - content.left;
+    const shiftY = corner.top - content.top;
+    for (const [id, p] of placed) placed.set(id, { x: p.x + shiftX, y: p.y + shiftY });
+
+    const size = { width: Math.round(corner.left + width + LOOP_PADDING), height: Math.round(corner.top + height + LOOP_PADDING) };
+    if (size.width !== loop.size.width || size.height !== loop.size.height) loop.size = size;
+}
+
+/**
+ * How far a U-shaped line (leaving and entering on the same side, e.g. bottom to bottom) must run past its ends to pass
+ * everything between them, such as an error branch hanging below the row, with an arrow length to spare.
+ */
+function uTurnDepth(a: Point, b: Point, side: number, obstacles: Rect[], arrowLength: number): number {
+    const out = SIDE_DIRECTIONS[side];
+    const [low, high] = out.y !== 0 ? [Math.min(a.x, b.x), Math.max(a.x, b.x)] : [Math.min(a.y, b.y), Math.max(a.y, b.y)];
+    const edge = out.y > 0 ? Math.max(a.y, b.y) : out.y < 0 ? Math.min(a.y, b.y) : out.x > 0 ? Math.max(a.x, b.x) : Math.min(a.x, b.x);
+    let depth = arrowLength;
+    for (const r of obstacles) {
+        const [from, to] = out.y !== 0 ? [r.left, r.right] : [r.top, r.bottom];
+        if (to <= low || from >= high) continue;
+        // How far beyond the line's starting edge this object reaches, in the direction the U goes.
+        const reach = out.y > 0 ? r.bottom - edge : out.y < 0 ? edge - r.top : out.x > 0 ? r.right - edge : edge - r.left;
+        const start = out.y > 0 ? r.top - edge : out.y < 0 ? edge - r.bottom : out.x > 0 ? r.left - edge : edge - r.right;
+        if (reach > 0 && start > -1) depth = Math.max(depth, reach + arrowLength);
+    }
+    return depth;
+}
+
+/**
+ * Control points for a U-turn curve that clears every obstacle by half an arrow length: starting below the deepest
+ * object between the ends, it dips further until the curve itself (whose sides slant) is clear, within a limit.
+ */
+function uTurnCurve(a: Point, b: Point, side: number, obstacles: Rect[], arrowLength: number): { p1: Point; p2: Point } {
+    const margin = arrowLength / 2;
+    const inflated = obstacles.map(r => ({ left: r.left - margin, right: r.right + margin, top: r.top - margin, bottom: r.bottom + margin }));
+    const first = uTurnDepth(a, b, side, obstacles, arrowLength);
+    // A cubic only gets three quarters of the way to control points beside it, so they sit further out.
+    const controlsAt = (depth: number) => {
+        const corners = routeBetween(a, side, b, side, (depth * 4) / 3);
+        return { p1: corners[1], p2: corners[corners.length - 2] };
+    };
+    // Deep enough for a curve under a tall loop: up to 16 steps of one arrow length.
+    for (let attempt = 0, depth = first; attempt < 16; attempt++, depth += arrowLength) {
+        const controls = controlsAt(depth);
+        if (!inflated.some(r => routeCrosses(cubicPoints(a, controls.p1, controls.p2, b), r))) return controls;
+    }
+    // Nothing clears it (something sits right where the line has to go): keep a sensible depth.
+    return controlsAt(first);
+}
+
+/** Points along a cubic curve from `a` to `b` with control points `p1` and `p2`. */
+function cubicPoints(a: Point, p1: Point, p2: Point, b: Point, steps = 24): Point[] {
+    const points: Point[] = [];
+    for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const u = 1 - t;
+        points.push({
+            x: u * u * u * a.x + 3 * u * u * t * p1.x + 3 * u * t * t * p2.x + t * t * t * b.x,
+            y: u * u * u * a.y + 3 * u * u * t * p1.y + 3 * u * t * t * p2.y + t * t * t * b.y
+        });
+    }
+    return points;
+}
+
+/** With fixing the happy path switched off, a decision's true and false outcomes keep the layout the developer drew. */
+function keepsDecisionOutcome(flow: SequenceFlow, settings: Settings): boolean {
+    const caseValue = flow.caseValues[0];
+    return !settings.fixHappyPath && caseValue?.$Type === "Microflows$EnumerationCase" && (caseValue.value === "true" || caseValue.value === "false");
+}
+
+/** Shortest distance between two rectangles (0 when they touch or overlap). */
+function distance(a: Rect, b: Rect): number {
+    const gapX = Math.max(b.left - a.right, a.left - b.right);
+    const gapY = Math.max(b.top - a.bottom, a.top - b.bottom);
+    return Math.hypot(Math.max(0, gapX), Math.max(0, gapY));
+}
+
+function boundingBox(rects: Rect[]): Rect {
+    return {
+        left: Math.min(...rects.map(r => r.left)),
+        right: Math.max(...rects.map(r => r.right)),
+        top: Math.min(...rects.map(r => r.top)),
+        bottom: Math.max(...rects.map(r => r.bottom))
+    };
+}
+
+class Placer {
+    placed = new Map<string, Point>();
+    forcedPlacements = 0;
+    /** Number of unhappy or custom flows taken from the start to reach an object; 0 is the main row. */
+    private levels = new Map<string, number>();
+    /** How many more placements may be tried before branches simply take their first choice (see tryLayout). */
+    private attemptsLeft = MAX_ATTEMPTS;
+    /** Merges that were reached, waiting until everything that flows into them has been placed. */
+    private pendingMerges = new Set<string>();
+
+    constructor(
+        private readonly graph: Graph,
+        private readonly ids: Set<string>,
+        private readonly settings: Settings
+    ) {
+        this.arrowLength = settings.arrowLength;
+        this.tolerance = settings.tolerance;
+        this.variableLabelGap = settings.variableLabelGap;
+    }
+
+    /** Base spacing: the arrow length after an action, also used between unconnected objects. */
+    private readonly arrowLength: number;
+    private readonly tolerance: number;
+    private readonly variableLabelGap: number;
+
+    /** Length of an arrow leaving the given object: longer after a decision. */
+    private gap(originId: string): number {
+        return arrowLengthFrom(this.obj(originId), this.settings);
+    }
+
+    layoutAll(starts: MfObject[]) {
+        for (const start of starts) this.layoutFrom(start.$ID, start.relativeMiddlePoint, true, 0);
+        while (this.pendingMerges.size > 0) {
+            const pending = [...this.pendingMerges];
+            const next = pending.find(id => this.mergeInputs(id).every(f => this.placed.has(f.origin))) ?? pending[0];
+            this.pendingMerges.delete(next);
+            if (!this.placed.has(next)) this.placeMerge(next);
+        }
+        this.replaceConnectingMerges();
+        this.lowerBranchesUnderObstacles();
+    }
+
+    /**
+     * A branch that rejoins a merge from below runs along its row and then up into the merge. When that line would pass
+     * closer than an arrow length under another object (a loop, typically), the branch row moves down until it is clear.
+     */
+    private lowerBranchesUnderObstacles() {
+        for (const [mergeId, m] of [...this.placed]) {
+            if (this.obj(mergeId).$Type !== MERGE) continue;
+            for (const flow of this.mergeInputs(mergeId)) {
+                const o = this.placed.get(flow.origin);
+                if (!o || o.y <= m.y + this.tolerance || m.x <= o.x) continue;
+                const row = this.branchRow(flow.origin);
+                // A row with enumeration/inheritance outcomes hanging off it stays: those keep their offset to the decision.
+                const hasCustomOutcomes = row.some(n => (this.graph.outgoing.get(n) ?? []).some(isCustomCase));
+                if (row.length === 0 || hasCustomOutcomes) continue;
+                const lineLeft = o.x + this.right(flow.origin);
+                const lineRight = m.x;
+                let neededY = o.y;
+                for (const [n, q] of this.placed) {
+                    if (n === mergeId || row.includes(n)) continue;
+                    const r = spacingRect(this.obj(n), q, this.variableLabelGap);
+                    if (r.right <= lineLeft || r.left >= lineRight || r.top >= o.y) continue;
+                    neededY = Math.max(neededY, r.bottom + this.arrowLength);
+                }
+                if (neededY <= o.y + 0.5) continue;
+                const shift = neededY - o.y;
+                const before = new Map(this.placed);
+                for (const n of row) {
+                    const q = this.placed.get(n)!;
+                    this.placed.set(n, { x: q.x, y: q.y + shift });
+                }
+                const moved = this.placed;
+                this.placed = new Map([...moved].filter(([n]) => !row.includes(n)));
+                const blocked = row.some(n => this.collides(n, moved.get(n)!));
+                this.placed = blocked ? before : moved;
+            }
+        }
+    }
+
+    /**
+     * An object and the objects before it on the same row, back to where an unhappy flow came down into that row.
+     * Empty when the row does not start that way (e.g. an enumeration outcome, which keeps the developer's layout).
+     */
+    private branchRow(id: string): string[] {
+        const row = [id];
+        const y = this.placed.get(id)!.y;
+        for (let current = id; ; ) {
+            const incoming = (this.graph.incoming.get(current) ?? []).filter(f => this.placed.has(f.origin));
+            if (incoming.length !== 1) return [];
+            const flow = incoming[0];
+            if (Math.abs(this.placed.get(flow.origin)!.y - y) > this.tolerance) {
+                return isUnhappy(flow) ? row : [];
+            }
+            if (isCustomCase(flow) || row.includes(flow.origin)) return [];
+            row.push(flow.origin);
+            current = flow.origin;
+        }
+    }
+
+    /**
+     * Places an object and, recursively, everything after it (merges are only queued). Returns false when something
+     * would overlap; the caller then restores its snapshot and tries another position. With `force`, overlaps are accepted.
+     */
+    private layoutFrom(id: string, p: Point, force: boolean, level: number): boolean {
+        if (this.placed.has(id)) return true;
+        if (!force && this.collides(id, p)) return false;
+        this.placed.set(id, p);
+        this.levels.set(id, level);
+        return this.placeOutgoing(id, p, force, level);
+    }
+
+    /** Places what comes after an object that is in place: the chain to its right, its branches and custom outcomes. */
+    private placeOutgoing(id: string, p: Point, force: boolean, level: number): boolean {
+        const forward: SequenceFlow[] = [];
+        const branches: SequenceFlow[] = [];
+        const custom: SequenceFlow[] = [];
+        const keptTrue: SequenceFlow[] = [];
+        const keptFalse: SequenceFlow[] = [];
+        for (const flow of this.graph.outgoing.get(id) ?? []) {
+            if (!this.ids.has(flow.destination) || this.placed.has(flow.destination)) continue;
+            if (this.obj(flow.destination).$Type === "Microflows$ExclusiveMerge") this.pendingMerges.add(flow.destination);
+            else if (keepsDecisionOutcome(flow, this.settings)) (isUnhappy(flow) ? keptFalse : keptTrue).push(flow);
+            else if (!this.settings.fixHappyPath && isBranchEnd(flow, this.graph)) keptFalse.push(flow);
+            else if (isCustomCase(flow)) custom.push(flow);
+            else if (isUnhappy(flow) || isBranchEnd(flow, this.graph)) branches.push(flow);
+            else forward.push(flow);
+        }
+        // Only one flow can continue on the same row; any extra keeps its current relative position.
+        custom.push(...forward.splice(1));
+
+        // The forward chain goes first so that branches are placed around it.
+        for (const flow of forward) {
+            const next = { x: p.x + this.right(id) + this.gap(id) + this.left(flow.destination), y: p.y };
+            if (!this.layoutFrom(flow.destination, next, force, level)) return false;
+        }
+        for (const flow of keptTrue) {
+            // A true outcome goes in the direction it was drawn from the decision, at the arrow length, or in line on the
+            // row when that spot is taken; either way it continues the main row (placed before the branches, at its level).
+            if (this.tryLayout(flow.destination, this.drawnDirection(flow, id, p), level)) continue;
+            const inline = { x: p.x + this.right(id) + this.gap(id) + this.left(flow.destination), y: p.y };
+            if (!this.layoutFrom(flow.destination, inline, force, level)) return false;
+        }
+        for (const flow of keptFalse) {
+            // A false outcome in the direction it was drawn, at the arrow length, or as a normal branch when that is taken.
+            if (this.tryLayout(flow.destination, this.drawnDirection(flow, id, p), level + 1)) continue;
+            branches.push(flow);
+        }
+        for (const flow of branches) {
+            // The end of a short branch continues in the branch's direction. A branch the developer drew upward stays up.
+            const into = this.graph.incoming.get(id)?.[0];
+            const drawnUp =
+                !isBranchEnd(flow, this.graph) && this.obj(flow.destination).relativeMiddlePoint.y < this.obj(id).relativeMiddlePoint.y - this.tolerance;
+            const preferUp = isBranchEnd(flow, this.graph) && into !== undefined && (this.placed.get(into.origin)?.y ?? p.y) > p.y;
+            if (!this.placeBranch(id, p, flow.destination, force, level + 1, preferUp, drawnUp)) return false;
+        }
+        for (const flow of custom) {
+            if (!this.placeCustom(id, p, flow.destination, force, level + 1)) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Down first, also further down past whatever is in the way; up only when nothing below fits. With `preferUp` (the
+     * rest of a branch that goes up) up comes first. With `drawnUp` (the developer drew the branch upward) the branch only
+     * goes down if that takes at most one extra arrow length; otherwise it stays up.
+     */
+    private placeBranch(originId: string, p: Point, id: string, force: boolean, level: number, preferUp = false, drawnUp = false): boolean {
+        if (this.placed.has(id)) return true;
+        const down = p.y + this.below(originId) + this.gap(originId) + this.above(id);
+        const up = p.y - this.above(originId) - this.gap(originId) - this.below(id);
+        // Something in the way below is no reason to go up yet: first try just below it.
+        const pastObstacles = this.belowObstacles(id, { x: p.x, y: down });
+        const downwards = pastObstacles === undefined ? [down] : [down, pastObstacles];
+        for (let row = 1; row <= MAX_EXTRA_ROWS; row++) downwards.push(Math.max(down, pastObstacles ?? down) + row * this.arrowLength);
+        const nearby = downwards.filter(y => y <= down + this.gap(originId));
+        const candidates = preferUp
+            ? [up, ...downwards]
+            : drawnUp
+              ? [...nearby, up, ...downwards.filter(y => !nearby.includes(y))]
+              : [...downwards, up];
+
+        for (const y of candidates) {
+            if (this.tryLayout(id, { x: p.x, y }, level)) return true;
+        }
+        if (!force) return false;
+        this.forcedPlacements++;
+        return this.layoutFrom(id, { x: p.x, y: down }, true, level);
+    }
+
+    /**
+     * Where a flow's destination goes when the flow keeps the side it leaves its origin (now at `p`) by, as drawn: straight
+     * out from that side, one arrow length away.
+     */
+    private drawnDirection(flow: SequenceFlow, originId: string, p: Point): Point {
+        const id = flow.destination;
+        const gap = this.gap(originId);
+        switch (flow.originConnectionIndex) {
+            case BOTTOM:
+                return { x: p.x, y: p.y + this.below(originId) + gap + this.above(id) };
+            case TOP:
+                return { x: p.x, y: p.y - this.above(originId) - gap - this.below(id) };
+            case LEFT:
+                return { x: p.x - this.left(originId) - gap - this.right(id), y: p.y };
+            default:
+                return { x: p.x + this.right(originId) + gap + this.left(id), y: p.y };
+        }
+    }
+
+    /** Where an object goes when it keeps the offset to `originId` (now at `p`) that the developer drew. */
+    private drawnOffset(originId: string, p: Point, id: string): Point {
+        const origin = this.obj(originId).relativeMiddlePoint;
+        const current = this.obj(id).relativeMiddlePoint;
+        return { x: p.x + current.x - origin.x, y: p.y + current.y - origin.y };
+    }
+
+    /** Enumeration/inheritance outcomes keep the offset the developer gave them. */
+    private placeCustom(originId: string, p: Point, id: string, force: boolean, level: number): boolean {
+        if (this.placed.has(id)) return true;
+        const target = this.drawnOffset(originId, p, id);
+        if (this.tryLayout(id, target, level)) return true;
+        if (!force) return false;
+        // Closer than the usual spacing is the developer's choice here; only real overlaps are reported.
+        if (this.collides(id, target, 0)) this.forcedPlacements++;
+        return this.layoutFrom(id, target, true, level);
+    }
+
+    /**
+     * Tries every sensible spot for a merge (straight above or below an input, right of all inputs, on existing rows)
+     * and takes the cheapest free one: few bends, short lines, no lines through objects, close to the main input's row.
+     */
+    private placeMerge(id: string) {
+        const inputs = this.placedInputs(id);
+        if (inputs.length === 0) return;
+        const level = this.mainInput(inputs).level;
+        const score = (points: Point[]) => points.map(p => ({ p, cost: this.mergeCost(id, p, inputs) })).sort((a, b) => a.cost - b.cost);
+        let candidates = score(this.mergeCandidates(id, inputs));
+        if (candidates.length > 0 && candidates[0].cost >= CROSSING_COST) candidates = score(this.mergeCandidates(id, inputs, true));
+        for (const { p } of candidates) {
+            if (this.tryLayout(id, p, level)) {
+                this.alignUnhappyInput(id, inputs, p);
+                return;
+            }
+        }
+        this.forcedPlacements++;
+        this.layoutFrom(id, candidates[0].p, true, level);
+    }
+
+    /**
+     * Once everything is placed, a merge that only leads into another merge moves to its cheapest spot again,
+     * now that all lines around it are known.
+     */
+    private replaceConnectingMerges() {
+        for (let pass = 0; pass < 2; pass++) {
+            for (const id of [...this.placed.keys()]) {
+                if (this.obj(id).$Type !== MERGE) continue;
+                const outgoing = (this.graph.outgoing.get(id) ?? []).filter(f => this.ids.has(f.destination));
+                if (outgoing.length !== 1 || this.obj(outgoing[0].destination).$Type !== MERGE) continue;
+                const inputs = this.placedInputs(id);
+                if (inputs.length === 0) continue;
+
+                const current = this.placed.get(id)!;
+                this.placed.delete(id);
+                let best = { p: current, cost: this.mergeCost(id, current, inputs) };
+                for (const p of this.mergeCandidates(id, inputs)) {
+                    if (this.collides(id, p)) continue;
+                    const cost = this.mergeCost(id, p, inputs);
+                    if (cost < best.cost - 0.5) best = { p, cost };
+                }
+                this.placed.set(id, best.p);
+            }
+        }
+    }
+
+    private placedInputs(id: string): MergeInput[] {
+        return this.mergeInputs(id)
+            .filter(f => this.placed.has(f.origin))
+            .map(flow => {
+                const happy = !isUnhappy(flow) && !isCustomCase(flow);
+                return { flow, origin: this.placed.get(flow.origin)!, happy, level: this.levels.get(flow.origin)! + (happy ? 0 : 1) };
+            });
+    }
+
+    /** The input closest to the main row. An activity's row wins over another merge's, as merges may still move. */
+    private mainInput(inputs: MergeInput[]): MergeInput {
+        const isMerge = (i: MergeInput) => Number(this.obj(i.flow.origin).$Type === MERGE);
+        return [...inputs].sort(
+            (a, b) => a.level - b.level || Number(b.happy) - Number(a.happy) || isMerge(a) - isMerge(b) || a.origin.y - b.origin.y
+        )[0];
+    }
+
+    /** The main input's row, or for an unhappy main input the row below it. */
+    private preferredY(id: string, main: MergeInput): number {
+        return main.happy ? main.origin.y : main.origin.y + this.below(main.flow.origin) + this.gap(main.flow.origin) + this.above(id);
+    }
+
+    private mergeCandidates(id: string, inputs: MergeInput[], furtherRight = false): Point[] {
+        const rightOf = (i: MergeInput) => i.origin.x + this.right(i.flow.origin) + this.gap(i.flow.origin) + this.left(id);
+        const rightOfAll = Math.max(...inputs.map(rightOf));
+        const xs = new Set([rightOfAll, ...inputs.map(i => i.origin.x)]);
+        if (furtherRight) {
+            // Past an object further right, for when every usual spot has a line running through something.
+            for (const [n, q] of this.placed) {
+                const x = q.x + this.right(n) + this.arrowLength + this.left(id);
+                if (x > rightOfAll) xs.add(x);
+            }
+        }
+        // Every input must come from the left, from straight above or below, or be an unhappy flow from another row.
+        const validXs = [...xs].filter(x =>
+            inputs.every(i => rightOf(i) <= x + 0.5 || Math.abs(i.origin.x - x) <= 0.5 || (isUnhappy(i.flow) && i.origin.x < x))
+        );
+
+        const ys = new Set<number>();
+        for (const input of inputs) {
+            const o = input.flow.origin;
+            ys.add(input.origin.y)
+                .add(input.origin.y + this.below(o) + this.gap(o) + this.above(id))
+                .add(input.origin.y - this.above(o) - this.gap(o) - this.below(id));
+        }
+        // Existing rows, and one arrow length below every object.
+        for (const [n, q] of this.placed) ys.add(q.y).add(q.y + this.below(n) + this.arrowLength + this.above(id));
+        const lowest = Math.max(...ys);
+        for (let row = 1; row <= MAX_EXTRA_ROWS; row++) ys.add(lowest + row * this.arrowLength);
+
+        return validXs.flatMap(x => [...ys].map(y => ({ x, y })));
+    }
+
+    private mergeCost(id: string, p: Point, inputs: MergeInput[]): number {
+        const main = this.mainInput(inputs);
+        const preferredY = this.preferredY(id, main);
+        let cost = Math.abs(p.y - preferredY) * ROW_DRIFT_COST + (p.y < preferredY - this.tolerance ? ABOVE_COST : 0);
+        if (main.happy && Math.abs(p.y - preferredY) > this.tolerance) cost += LEAVE_ROW_COST;
+        const aligned = this.alignableInput(id, inputs, p);
+        for (const input of inputs) {
+            let origin = input.origin;
+            if (input === aligned) {
+                // Moving the origin right lengthens the arrow into it.
+                cost += p.x - origin.x;
+                origin = { x: p.x, y: origin.y };
+            }
+            cost += this.lineCost(input.flow, input.flow.origin, origin, id, p);
+        }
+        for (const flow of this.graph.outgoing.get(id) ?? []) {
+            const target = this.placed.get(flow.destination);
+            // A line leaving the merge runs on the merge's row, so it needs the clearance of the merge itself.
+            if (target) cost += this.lineCost(flow, id, p, flow.destination, target, this.obj(id).size.height);
+        }
+        return cost;
+    }
+
+    /** Length, bends and running through objects, for a flow (as thick as `thickness`) between two objects at the given positions. */
+    private lineCost(flow: SequenceFlow, fromId: string, from: Point, toId: string, to: Point, thickness = 0): number {
+        const [originSide, destinationSide] =
+            connectionSides(flow, classify(flow, this.graph), from, to, this.tolerance) ?? [flow.originConnectionIndex, flow.destinationConnectionIndex];
+        const a = attachPoint(this.obj(fromId), originSide, from);
+        const b = attachPoint(this.obj(toId), destinationSide, to);
+        const others = [...this.placed].filter(([n]) => n !== fromId && n !== toId);
+        let route: Point[];
+        let margin: number;
+        if (originSide === destinationSide) {
+            // A U-turn becomes one curve with slanted sides: check that curve, exactly as updateFlows will draw it.
+            const u = uTurnCurve(a, b, originSide, others.map(([n, q]) => drawnRect(this.obj(n), q)), this.arrowLength);
+            route = cubicPoints(a, u.p1, u.p2, b);
+            margin = this.arrowLength / 2;
+        } else {
+            route = routeBetween(a, originSide, b, destinationSide, this.arrowLength + 1);
+            // Lines keep an arrow length of clearance from other objects, like objects in neighbouring rows do.
+            margin = this.arrowLength + thickness / 2;
+        }
+        const crosses = others.some(([n, q]) => {
+            const r = rectAt(this.obj(n), q);
+            const label = labelRect(this.obj(n), q);
+            return (
+                routeCrosses(route, { left: r.left - margin, right: r.right + margin, top: r.top - margin, bottom: r.bottom + margin }) ||
+                (label !== undefined && routeCrosses(route, label))
+            );
+        });
+        const dx = Math.abs(to.x - from.x);
+        const dy = Math.abs(to.y - from.y);
+        const straight = dx <= this.tolerance || dy <= this.tolerance;
+        return dx + dy + (straight ? 0 : BEND_COST) + (crosses ? CROSSING_COST : 0);
+    }
+
+    /**
+     * The unhappy input from another row that can be moved right to drop straight into a merge at `p`:
+     * the rightmost one left of it, unless one already drops straight into it. Only an origin that is entered by
+     * plain flows from the left on its own row can move: those arrows just get longer.
+     */
+    private alignableInput(id: string, inputs: MergeInput[], p: Point): MergeInput | undefined {
+        const unhappy = inputs.filter(i => isUnhappy(i.flow) && Math.abs(i.origin.y - p.y) > 0.5);
+        if (unhappy.some(i => Math.abs(i.origin.x - p.x) <= 0.5)) return undefined;
+        return unhappy
+            .filter(i => i.origin.x < p.x && this.canStretchInto(i.flow.origin) && !this.reachesOtherwise(i.flow, id))
+            .sort((a, b) => b.origin.x - a.origin.x)[0];
+    }
+
+    /**
+     * Whether the flow's origin also reaches the merge along another path, as in an if/else where the `true` branch
+     * ends in the same merge: moving that origin right would drag the whole branch past the merge.
+     */
+    private reachesOtherwise(flow: SequenceFlow, mergeId: string): boolean {
+        const seen = new Set([flow.origin]);
+        const todo = (this.graph.outgoing.get(flow.origin) ?? []).filter(f => f !== flow).map(f => f.destination);
+        while (todo.length > 0) {
+            const id = todo.pop()!;
+            if (id === mergeId) return true;
+            if (seen.has(id) || !this.ids.has(id)) continue;
+            seen.add(id);
+            for (const f of this.graph.outgoing.get(id) ?? []) todo.push(f.destination);
+        }
+        return false;
+    }
+
+    private canStretchInto(id: string): boolean {
+        const p = this.placed.get(id)!;
+        const incoming = (this.graph.incoming.get(id) ?? []).filter(f => this.placed.has(f.origin));
+        return (
+            incoming.length > 0 &&
+            incoming.every(f => {
+                const q = this.placed.get(f.origin)!;
+                return !isUnhappy(f) && !isCustomCase(f) && Math.abs(q.y - p.y) <= this.tolerance && q.x < p.x;
+            })
+        );
+    }
+
+    /**
+     * Makes an unhappy flow from another row a straight vertical arrow into the merge, by moving its origin (and what
+     * follows it, up to the merge) right until it is above or below the merge. That arrow into the origin gets longer.
+     */
+    private alignUnhappyInput(id: string, inputs: MergeInput[], p: Point) {
+        const candidate = this.alignableInput(id, inputs, p);
+        if (!candidate) return;
+
+        const shift = p.x - candidate.origin.x;
+        const afterMerge = this.reachableFrom(id);
+        const movingSet = new Set([...this.reachableFrom(candidate.flow.origin)].filter(n => !afterMerge.has(n) && this.placed.has(n)));
+        // Only take along objects whose inputs all move too; otherwise their offset to an input that stays would grow.
+        for (let changed = true; changed; ) {
+            changed = false;
+            for (const n of movingSet) {
+                const fixedInput = (this.graph.incoming.get(n) ?? []).some(f => this.placed.has(f.origin) && !movingSet.has(f.origin));
+                if (n !== candidate.flow.origin && fixedInput) {
+                    movingSet.delete(n);
+                    changed = true;
+                }
+            }
+        }
+        const moving = [...movingSet];
+        const before = new Map(this.placed);
+        for (const n of moving) {
+            const q = this.placed.get(n)!;
+            this.placed.set(n, { x: q.x + shift, y: q.y });
+        }
+        const moved = this.placed;
+        this.placed = new Map([...moved].filter(([n]) => !moving.includes(n)));
+        const blocked = moving.some(n => this.collides(n, moved.get(n)!));
+        this.placed = blocked ? before : moved;
+    }
+
+    /** Flows into a merge, except flows that loop back from after it. */
+    private mergeInputs(id: string): SequenceFlow[] {
+        const downstream = this.reachableFrom(id);
+        return (this.graph.incoming.get(id) ?? []).filter(f => this.ids.has(f.origin) && !downstream.has(f.origin));
+    }
+
+    private tryLayout(id: string, p: Point, level: number): boolean {
+        // Retrying a whole chain at each candidate spot can multiply in long chains of decisions: cap the search.
+        if (this.attemptsLeft-- <= 0) return false;
+        const placed = new Map(this.placed);
+        const levels = new Map(this.levels);
+        const pendingMerges = new Set(this.pendingMerges);
+        const forced = this.forcedPlacements;
+        if (this.layoutFrom(id, p, false, level)) return true;
+        this.placed = placed;
+        this.levels = levels;
+        this.pendingMerges = pendingMerges;
+        this.forcedPlacements = forced;
+        return false;
+    }
+
+    private reachableFrom(id: string): Set<string> {
+        const seen = new Set([id]);
+        const todo = [id];
+        while (todo.length > 0) {
+            for (const flow of this.graph.outgoing.get(todo.pop()!) ?? []) {
+                if (this.ids.has(flow.destination) && !seen.has(flow.destination)) {
+                    seen.add(flow.destination);
+                    todo.push(flow.destination);
+                }
+            }
+        }
+        return seen;
+    }
+
+    /**
+     * The first spot straight below `p` where the object no longer runs into anything (keeping an arrow length from
+     * boxes and a small margin from labels), or undefined when `p` is free already or nothing is found within a few rows.
+     */
+    private belowObstacles(id: string, p: Point): number | undefined {
+        let y = p.y;
+        for (let attempt = 0; attempt <= MAX_EXTRA_ROWS; attempt++) {
+            const box = rectAt(this.obj(id), { x: p.x, y });
+            const ownLabel = labelRect(this.obj(id), { x: p.x, y });
+            let clearY: number | undefined;
+            for (const [otherId, q] of this.placed) {
+                const other = rectAt(this.obj(otherId), q);
+                const label = labelRect(this.obj(otherId), q);
+                const hitsBox = distance(other, box) < this.arrowLength || (ownLabel !== undefined && distance(other, ownLabel) < LABEL_MARGIN);
+                const hitsLabel = label !== undefined && (distance(label, box) < LABEL_MARGIN || (ownLabel !== undefined && distance(label, ownLabel) < LABEL_MARGIN));
+                if (hitsBox) clearY = Math.max(clearY ?? -Infinity, other.bottom + this.arrowLength + this.above(id));
+                if (hitsLabel) clearY = Math.max(clearY ?? -Infinity, label!.bottom + LABEL_MARGIN + this.above(id));
+            }
+            if (clearY === undefined) return y === p.y ? undefined : y;
+            y = Math.max(clearY, y + 1);
+        }
+        return undefined;
+    }
+
+    /**
+     * Objects overlap, or their boxes are closer than `minDistance` (by default one arrow length), or a variable name
+     * label comes within a small margin of another object or label.
+     */
+    private collides(id: string, p: Point, minDistance = this.arrowLength): boolean {
+        const a = rectAt(this.obj(id), p);
+        const aLabel = labelRect(this.obj(id), p);
+        for (const [otherId, q] of this.placed) {
+            const b = rectAt(this.obj(otherId), q);
+            if (distance(a, b) < minDistance || (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom)) return true;
+            const bLabel = labelRect(this.obj(otherId), q);
+            if (aLabel && (distance(aLabel, b) < LABEL_MARGIN || (bLabel && distance(aLabel, bLabel) < LABEL_MARGIN))) return true;
+            if (bLabel && distance(bLabel, a) < LABEL_MARGIN) return true;
+        }
+        return false;
+    }
+
+    private obj(id: string) {
+        return this.graph.nodes.get(id)!.obj;
+    }
+
+    /** Distance from an object's center to the left of what it shows: its box, or a wider variable name label. */
+    private left(id: string) {
+        return this.obj(id).size.width / 2 + labelOverflow(this.obj(id));
+    }
+
+    private right(id: string) {
+        return this.left(id);
+    }
+
+    /** Distance from an object's center to its top edge. */
+    private above(id: string) {
+        return this.obj(id).size.height / 2;
+    }
+
+    /** Distance from an object's center to the bottom of what it shows: its box, or its variable name label. */
+    private below(id: string) {
+        return this.obj(id).size.height / 2 + labelHeight(this.obj(id), this.variableLabelGap);
+    }
+}
+
+/** Sets connection sides that match the new positions and lets Studio Pro re-route the lines. */
+function updateFlows(graph: Graph, settings: Settings, moved: Set<string>) {
+    for (const flow of graph.flows) {
+        const origin = graph.nodes.get(flow.origin)?.obj;
+        const destination = graph.nodes.get(flow.destination)?.obj;
+        // Enumeration/inheritance outcomes are drawn by the developer, including where they enter a merge; so are true
+        // outcomes when fixing the happy path is switched off.
+        if (!origin || !destination || isCustomCase(flow)) continue;
+        // Decision outcomes kept in their drawn direction keep their sides; only their curve follows the new distance.
+        const keptDirection = keepsDecisionOutcome(flow, settings) || (!settings.fixHappyPath && isBranchEnd(flow, graph));
+
+        let changed = moved.has(flow.origin) || moved.has(flow.destination);
+        const sides = keptDirection
+            ? undefined
+            : connectionSides(flow, classify(flow, graph), origin.relativeMiddlePoint, destination.relativeMiddlePoint, settings.tolerance);
+        if (sides && (flow.originConnectionIndex !== sides[0] || flow.destinationConnectionIndex !== sides[1])) {
+            flow.originConnectionIndex = sides[0];
+            flow.destinationConnectionIndex = sides[1];
+            changed = true;
+        }
+        // A U-turn's curve depends on everything between its ends, so it is shaped again even when its ends stay put.
+        const uTurn = flow.originConnectionIndex === flow.destinationConnectionIndex;
+        if (!changed && !(uTurn && flow.line.$Type === "Microflows$BezierCurve")) continue;
+        if (flow.line.$Type === "Microflows$OrthogonalPath" && flow.line.segmentPositions.length > 0) {
+            flow.line.segmentPositions = [];
+        }
+        if (flow.line.$Type === "Microflows$BezierCurve") {
+            const [originVector, destinationVector] = bezierVectors(flow, origin, destination, settings, graph);
+            const same = (x: Size, y: Size) => x.width === y.width && x.height === y.height;
+            if (!same(flow.line.originControlVector, originVector)) flow.line.originControlVector = originVector;
+            if (!same(flow.line.destinationControlVector, destinationVector)) flow.line.destinationControlVector = destinationVector;
+        }
+    }
+}
+
+/**
+ * Control vectors that make Studio Pro's curve follow the route the layout planned around other objects (and loops):
+ * both control points on the corner of an L, at the turns of an S, or below/above both ends of a U. A straight arrow
+ * keeps Studio Pro's own short vectors. Control points are relative to the end they belong to.
+ */
+function bezierVectors(flow: SequenceFlow, origin: MfObject, destination: MfObject, settings: Settings, graph: Graph): [Size, Size] {
+    const a = attachPoint(origin, flow.originConnectionIndex);
+    const b = attachPoint(destination, flow.destinationConnectionIndex);
+    const straight = Math.abs(a.x - b.x) <= settings.tolerance || Math.abs(a.y - b.y) <= settings.tolerance;
+    if (straight && flow.originConnectionIndex !== flow.destinationConnectionIndex) {
+        return [controlVector(origin, flow.originConnectionIndex), controlVector(destination, flow.destinationConnectionIndex)];
+    }
+    const vector = (from: Point, to: Point): Size => ({ width: Math.round(to.x - from.x), height: Math.round(to.y - from.y) });
+    if (flow.originConnectionIndex === flow.destinationConnectionIndex) {
+        // A U-turn passes below (or beside) everything between its ends.
+        const container = graph.nodes.get(origin.$ID)!.container;
+        const obstacles = [...graph.nodes.values()]
+            .filter(n => n.container === container && n.obj !== origin && n.obj !== destination && isFlowObject(n.obj))
+            .map(n => drawnRect(n.obj, n.obj.relativeMiddlePoint));
+        const u = uTurnCurve(a, b, flow.originConnectionIndex, obstacles, settings.arrowLength);
+        return [vector(a, u.p1), vector(b, u.p2)];
+    }
+    const route = routeBetween(a, flow.originConnectionIndex, b, flow.destinationConnectionIndex);
+    return [vector(a, route[1]), vector(b, route[route.length - 2])];
+}
+
+/** Points out of the side the line is attached to, so the curve leaves and enters perpendicular to that side. */
+function controlVector(obj: MfObject, side: number): Size {
+    const direction = SIDE_DIRECTIONS[side];
+    const isActivity = obj.$Type === "Microflows$ActionActivity" || obj.$Type === "Microflows$LoopedActivity";
+    const length = isActivity ? ACTIVITY_CONTROL_LENGTH : OTHER_CONTROL_LENGTH;
+    return { width: direction.x * length, height: direction.y * length };
+}
+
+function connectionSides(flow: SequenceFlow, kind: string, o: Point, d: Point, tolerance: number): [number, number] | undefined {
+    const dx = d.x - o.x;
+    const dy = d.y - o.y;
+    switch (kind) {
+        case "happy":
+            return [RIGHT, LEFT];
+        case "unhappy":
+            return dy > 0 ? [BOTTOM, TOP] : [TOP, BOTTOM];
+        case "rejoin":
+            if (dx < -tolerance) return undefined; // loops back: leave as drawn
+            if (Math.abs(dx) <= tolerance) return dy > 0 ? [BOTTOM, TOP] : [TOP, BOTTOM];
+            if (isUnhappy(flow)) {
+                // Leaves downwards (or upwards) like an unhappy flow, then turns right into the merge's left side.
+                const exit = dy < -tolerance ? TOP : BOTTOM;
+                return [exit, Math.abs(dy) <= tolerance ? exit : LEFT];
+            }
+            if (Math.abs(dy) <= tolerance) return [RIGHT, LEFT];
+            return [RIGHT, dy < 0 ? BOTTOM : TOP];
+        default:
+            return undefined;
+    }
+}

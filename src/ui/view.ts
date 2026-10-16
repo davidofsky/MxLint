@@ -1,0 +1,268 @@
+import { MIN_AUTO_FIX_DELAY, Settings } from "../core/settings";
+
+export interface PaneHandlers {
+    onChange(change: Partial<Settings>): void;
+    onFix(): void;
+    onReset(): void;
+}
+
+export interface PaneView {
+    setStatus(text: string, kind?: "ok" | "info" | "error"): void;
+}
+
+const STYLE = `
+:root {
+    --bg: #ffffff; --surface: #f6f7f9; --fg: #1f2329; --muted: #646a73; --border: #dfe1e5;
+    --accent: #146ff4; --accent-fg: #ffffff; --accent-hover: #0d5cd1; --ok: #1a7f37; --error: #c62828;
+    --track: #c9cdd4; --focus: rgba(20, 111, 244, 0.35);
+}
+:root[data-theme="dark"] {
+    --bg: #1e1f22; --surface: #26282c; --fg: #e3e5e8; --muted: #9aa0a8; --border: #3a3d42;
+    --accent: #3d8bff; --accent-fg: #ffffff; --accent-hover: #5c9dff; --ok: #4cc26b; --error: #ff6b6b;
+    --track: #4a4e55; --focus: rgba(61, 139, 255, 0.45);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--fg); font: 12px/1.45 "Segoe UI", system-ui, sans-serif; }
+.pane { padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 14px; max-width: 440px; }
+.header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.title { font-size: 14px; font-weight: 600; }
+.badge { font-size: 11px; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--track); }
+.badge.on::before { background: var(--ok); }
+.subtitle { color: var(--muted); margin-top: 2px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 4px 12px; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 0; }
+.row + .row { border-top: 1px solid var(--border); }
+.label { font-weight: 500; }
+.hint { color: var(--muted); font-size: 11px; margin-top: 1px; }
+.field { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+input[type=number] {
+    width: 58px; padding: 4px 6px; font: inherit; color: var(--fg); background: var(--bg);
+    border: 1px solid var(--border); border-radius: 4px; text-align: right;
+}
+input[type=number]:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--focus); }
+.switch { position: relative; width: 34px; height: 18px; flex: none; }
+.switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+.switch span { position: absolute; inset: 0; border-radius: 9px; background: var(--track); transition: background 0.15s; pointer-events: none; }
+.switch span::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%;
+    background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3); transition: transform 0.15s;
+}
+.switch input:checked + span { background: var(--accent); }
+.switch input:checked + span::after { transform: translateX(16px); }
+.switch input:focus-visible + span { box-shadow: 0 0 0 2px var(--focus); }
+.actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+button {
+    font: inherit; font-weight: 600; padding: 6px 14px; border-radius: 4px; border: 1px solid var(--accent);
+    background: var(--accent); color: var(--accent-fg); cursor: pointer;
+}
+button:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+button.secondary { background: transparent; color: var(--fg); border-color: var(--border); font-weight: 500; }
+button.secondary:hover { background: var(--surface); border-color: var(--muted); }
+button:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--focus); }
+.status { color: var(--muted); min-height: 1em; }
+.how { border-top: 1px solid var(--border); padding-top: 10px; }
+.how summary { cursor: pointer; font-weight: 600; color: var(--accent); list-style-position: inside; }
+.how summary:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--focus); border-radius: 3px; }
+.rules { margin: 8px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 7px; color: var(--fg); }
+.rules strong { font-weight: 600; }
+.status.ok { color: var(--ok); }
+.status.error { color: var(--error); }
+`;
+
+export function renderPane(root: HTMLElement, settings: Settings, handlers: PaneHandlers): PaneView {
+    let current = { ...settings };
+    const rules = el("ol", "rules");
+    rules.append(...ruleItems(current));
+    const change = (update: Partial<Settings>) => {
+        current = { ...current, ...update };
+        rules.replaceChildren(...ruleItems(current));
+        handlers.onChange(update);
+    };
+
+    if (!document.getElementById("mxlint-style")) {
+        const style = document.createElement("style");
+        style.id = "mxlint-style";
+        style.textContent = STYLE;
+        document.head.append(style);
+    }
+
+    const badge = el("span", "badge");
+    const setBadge = (on: boolean) => {
+        badge.className = on ? "badge on" : "badge";
+        badge.textContent = on ? "Auto-fix on" : "Auto-fix off";
+    };
+    setBadge(settings.autoFix);
+
+    const autoFix = el("input") as HTMLInputElement;
+    autoFix.type = "checkbox";
+    autoFix.checked = settings.autoFix;
+    autoFix.setAttribute("aria-label", "Fix automatically");
+    autoFix.onchange = () => {
+        setBadge(autoFix.checked);
+        change({ autoFix: autoFix.checked });
+    };
+    const toggle = el("label", "switch");
+    toggle.append(autoFix, el("span"));
+
+    const arrowLength = numberInput(settings.arrowLength, 1, "Arrow length");
+    arrowLength.onchange = () => {
+        const value = Number(arrowLength.value);
+        if (value > 0) change({ arrowLength: value });
+        else arrowLength.value = String(settings.arrowLength);
+    };
+    const tolerance = numberInput(settings.tolerance, 0, "Tolerance");
+    tolerance.onchange = () => {
+        const value = Number(tolerance.value);
+        if (value >= 0) change({ tolerance: value });
+        else tolerance.value = String(settings.tolerance);
+    };
+
+    const delay = numberInput(settings.autoFixDelay, MIN_AUTO_FIX_DELAY, "Auto-fix delay");
+    delay.step = "0.5";
+    delay.onchange = () => {
+        const value = Number(delay.value);
+        if (!(value > 0)) {
+            delay.value = String(current.autoFixDelay);
+            return;
+        }
+        const clamped = Math.max(MIN_AUTO_FIX_DELAY, value);
+        delay.value = String(clamped);
+        change({ autoFixDelay: clamped });
+    };
+
+    const labelGap = numberInput(settings.variableLabelGap, 0, "Variable name space");
+    labelGap.onchange = () => {
+        const value = Number(labelGap.value);
+        if (value >= 0) change({ variableLabelGap: value });
+        else labelGap.value = String(settings.variableLabelGap);
+    };
+
+    const decisionArrowLength = numberInput(settings.decisionArrowLength, 1, "Arrow length after a decision");
+    decisionArrowLength.onchange = () => {
+        const value = Number(decisionArrowLength.value);
+        if (value > 0) change({ decisionArrowLength: value });
+        else decisionArrowLength.value = String(settings.decisionArrowLength);
+    };
+
+    const fixHappy = el("input") as HTMLInputElement;
+    fixHappy.type = "checkbox";
+    fixHappy.checked = settings.fixHappyPath;
+    fixHappy.setAttribute("aria-label", "Fix the happy path");
+    fixHappy.onchange = () => change({ fixHappyPath: fixHappy.checked });
+    const fixHappyToggle = el("label", "switch");
+    fixHappyToggle.append(fixHappy, el("span"));
+
+    const shortBranch = numberInput(settings.shortBranchActions, 0, "Short false branch");
+    shortBranch.step = "1";
+    shortBranch.onchange = () => {
+        const value = Number(shortBranch.value);
+        if (Number.isInteger(value) && value >= 0) change({ shortBranchActions: value });
+        else shortBranch.value = String(current.shortBranchActions);
+    };
+
+    const keepAnnotations = el("input") as HTMLInputElement;
+    keepAnnotations.type = "checkbox";
+    keepAnnotations.checked = settings.keepAnnotationsInLoops;
+    keepAnnotations.setAttribute("aria-label", "Keep annotations inside loops");
+    keepAnnotations.onchange = () => change({ keepAnnotationsInLoops: keepAnnotations.checked });
+    const keepAnnotationsToggle = el("label", "switch");
+    keepAnnotationsToggle.append(keepAnnotations, el("span"));
+
+    const status = el("span", "status");
+    const fix = el("button", undefined, "Fix current flow");
+    fix.onclick = () => handlers.onFix();
+    const reset = el("button", "secondary", "Reset to defaults");
+    reset.onclick = () => handlers.onReset();
+
+    root.replaceChildren(
+        div("pane",
+            div("",
+                div("header", el("span", "title", "MxLint"), badge),
+                el("div", "subtitle", "Keeps microflow and nanoflow layouts tidy.")
+            ),
+            div("card",
+                row("Fix automatically", "Fixes the open flow once you stop changing it.", toggle),
+                row("Auto-fix delay", "Wait after your last change.", field(delay, "s")),
+                row(
+                    "Fix the happy path",
+                    "On: a decision's true outcome continues to the right and its false outcome goes down. Off: both keep the direction and distance you drew from the decision; everything else is still tidied.",
+                    fixHappyToggle
+                ),
+                row("Arrow length", "Gap between connected objects.", field(arrowLength)),
+                row("After a decision", "Arrows leaving a decision, which carry its outcome.", field(decisionArrowLength)),
+                row("Short false branch", "A false outcome with up to this many actions before its end event runs straight down.", field(shortBranch, "actions")),
+                row("Variable name space", "Extra room below an activity's variable name.", field(labelGap)),
+                row("Tolerance", "Allowed deviation when checking.", field(tolerance)),
+                row("Keep annotations inside loops", "A loop grows to fit the annotations in it.", keepAnnotationsToggle)
+            ),
+            div("actions", fix, reset, status),
+            details("How it works", rules)
+        )
+    );
+
+    return {
+        setStatus(text, kind = "info") {
+            status.className = `status ${kind}`;
+            status.textContent = text;
+        }
+    };
+}
+
+/** The rules the fixer applies, with the current settings filled in. */
+function ruleItems(s: Settings): HTMLElement[] {
+    const rules: [string, string][] = [
+        ["Happy path", `Runs left to right: arrows leave the right side and enter the left side. They are ${s.arrowLength}px after an action and ${s.decisionArrowLength}px after a decision, which shows its outcome on the arrow.${s.fixHappyPath ? "" : " Decisions are the exception: their true and false outcomes keep the direction and distance you drew from the decision (fixing the happy path is off)."}`],
+        ["Unhappy path", `Error handlers and false outcomes go straight down, further down when something is in the way, and up only when there is no room below at all. A branch you drew upward stays up. ${s.shortBranchActions > 0 ? `A false outcome with up to ${s.shortBranchActions} action${s.shortBranchActions === 1 ? "" : "s"} before its end event runs straight down as a whole, end event included.` : ""}`],
+        ["Your own layouts", "Enumeration and inheritance outcomes are yours to arrange: they keep their position relative to the decision, and their arrows are left alone."],
+        ["Merges", "A merge goes where the lines into it are straightest and stay clear of other objects. A false outcome drops straight into its merge where possible, even if the decision moves right for it."],
+        ["Labels", `Variable names under activities, and return values under end events, get ${s.variableLabelGap}px of room below them. A name wider than its activity makes the arrows beside it longer, so neighbouring labels stay an arrow length apart.`],
+        ["No lines through objects", "Curved arrows follow the planned route around objects. A branch that would run its line under a loop or other object moves down until it is clear."],
+        ["Loops", `Loops are sized tightly around their contents${s.keepAnnotationsInLoops ? " and the annotations in them" : ""}, with the contents beside or below the iterator, whichever makes the loop smaller.`],
+        ["What stays put", "The start event, parameters and free annotations stay where they are. An annotation attached to an object moves along with it."],
+        ["When it runs", s.autoFix ? `Automatically, ${s.autoFixDelay}s after your last change to the open flow, or when you press "Fix current flow". Undo (Ctrl+Z) reverts a fix.` : `When you press "Fix current flow" (auto-fix is off). Undo (Ctrl+Z) reverts a fix.`]
+    ];
+    return rules.map(([title, text]) => {
+        const item = el("li");
+        item.append(el("strong", undefined, `${title}:`), " ", text);
+        return item;
+    });
+}
+
+function details(summary: string, content: HTMLElement): HTMLElement {
+    const element = el("details", "how");
+    element.append(el("summary", undefined, summary), content);
+    return element;
+}
+
+function row(label: string, hint: string, control: HTMLElement): HTMLElement {
+    return div("row", div("", el("div", "label", label), el("div", "hint", hint)), control);
+}
+
+function field(input: HTMLInputElement, unit = "px"): HTMLElement {
+    const wrapper = el("label", "field");
+    wrapper.append(input, unit);
+    return wrapper;
+}
+
+function numberInput(value: number, min: number, label: string): HTMLInputElement {
+    const input = el("input") as HTMLInputElement;
+    input.type = "number";
+    input.min = String(min);
+    input.value = String(value);
+    input.setAttribute("aria-label", label);
+    return input;
+}
+
+function div(className: string, ...children: (HTMLElement | string)[]): HTMLElement {
+    const element = el("div", className || undefined);
+    element.append(...children);
+    return element;
+}
+
+function el(tag: string, className?: string, text?: string): HTMLElement {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text) element.textContent = text;
+    return element;
+}
