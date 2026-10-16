@@ -1,0 +1,75 @@
+export interface Settings {
+    /** Required gap in pixels between the edges of two connected objects. */
+    arrowLength: number;
+    /** The same for arrows leaving a decision, which carry an outcome caption such as "true". */
+    decisionArrowLength: number;
+    /** Allowed deviation in pixels for arrow length and alignment. */
+    tolerance: number;
+    /** Fix the layout of the open flow automatically once it has not changed for `autoFixDelay` seconds. */
+    autoFix: boolean;
+    autoFixDelay: number;
+    /** Extra space below activities that show a variable name, so arrows and objects below clear the text. */
+    variableLabelGap: number;
+    /** Size loops around the annotations inside them too, so those stay within the loop's border. */
+    keepAnnotationsInLoops: boolean;
+    /** Lay out decisions' true and false outcomes; when off, they keep the layout the developer drew. */
+    fixHappyPath: boolean;
+    /** A false outcome with at most this many actions before its end event runs straight down (0: never). */
+    shortBranchActions: number;
+}
+
+/** Shortest auto-fix delay in seconds; anything quicker would fix while you are still placing objects. */
+export const MIN_AUTO_FIX_DELAY = 0.5;
+
+export const DEFAULT_SETTINGS: Settings = {
+    arrowLength: 20,
+    decisionArrowLength: 50,
+    tolerance: 2,
+    autoFix: true,
+    autoFixDelay: 1.5,
+    variableLabelGap: 30,
+    keepAnnotationsInLoops: true,
+    fixHappyPath: true,
+    shortBranchActions: 3
+};
+
+/** Arrow length for a flow leaving an object of the given type. */
+export function arrowLengthFrom(origin: { $Type: string }, settings: Settings): number {
+    const decision = origin.$Type === "Microflows$ExclusiveSplit" || origin.$Type === "Microflows$InheritanceSplit";
+    return decision ? settings.decisionArrowLength : settings.arrowLength;
+}
+
+/** File in the app directory that stores the settings, so the whole team shares them via version control. */
+export const SETTINGS_FILE = "mxlint.json";
+
+export function parseSettings(text: string | null | undefined): Settings {
+    if (!text) return { ...DEFAULT_SETTINGS };
+    let raw: Partial<Settings>;
+    try {
+        raw = JSON.parse(text);
+    } catch {
+        return { ...DEFAULT_SETTINGS };
+    }
+    return {
+        arrowLength: positiveNumber(raw.arrowLength, DEFAULT_SETTINGS.arrowLength),
+        decisionArrowLength: positiveNumber(raw.decisionArrowLength, DEFAULT_SETTINGS.decisionArrowLength),
+        tolerance: nonNegativeNumber(raw.tolerance, DEFAULT_SETTINGS.tolerance),
+        autoFix: typeof raw.autoFix === "boolean" ? raw.autoFix : DEFAULT_SETTINGS.autoFix,
+        autoFixDelay: Math.max(MIN_AUTO_FIX_DELAY, positiveNumber(raw.autoFixDelay, DEFAULT_SETTINGS.autoFixDelay)),
+        variableLabelGap: nonNegativeNumber(raw.variableLabelGap, DEFAULT_SETTINGS.variableLabelGap),
+        keepAnnotationsInLoops: typeof raw.keepAnnotationsInLoops === "boolean" ? raw.keepAnnotationsInLoops : DEFAULT_SETTINGS.keepAnnotationsInLoops,
+        fixHappyPath: typeof raw.fixHappyPath === "boolean" ? raw.fixHappyPath : DEFAULT_SETTINGS.fixHappyPath,
+        shortBranchActions:
+            typeof raw.shortBranchActions === "number" && Number.isInteger(raw.shortBranchActions) && raw.shortBranchActions >= 0
+                ? raw.shortBranchActions
+                : DEFAULT_SETTINGS.shortBranchActions
+    };
+}
+
+function positiveNumber(value: unknown, fallback: number): number {
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function nonNegativeNumber(value: unknown, fallback: number): number {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
+}

@@ -1,0 +1,104 @@
+import type { Microflows, StudioProApi } from "@mendix/extensions-api";
+import { FlowDocument, useLabels, useTextMeasurer } from "./core/graph";
+import { buildLabels } from "./labels";
+import { fixLayout } from "./core/layout";
+import { parseSettings, Settings, SETTINGS_FILE } from "./core/settings";
+
+export const MICROFLOW = "Microflows$Microflow";
+export const NANOFLOW = "Microflows$Nanoflow";
+export type FlowType = typeof MICROFLOW | typeof NANOFLOW;
+export const FLOW_TYPES: FlowType[] = [MICROFLOW, NANOFLOW];
+
+export function isFlowType(type: string | null | undefined): type is FlowType {
+    return type === MICROFLOW || type === NANOFLOW;
+}
+
+function modelApi(studioPro: StudioProApi, type: FlowType) {
+    return type === NANOFLOW ? studioPro.app.model.nanoflows : studioPro.app.model.microflows;
+}
+
+export async function loadFlow(studioPro: StudioProApi, id: string, type: FlowType): Promise<FlowDocument | null> {
+    return type === NANOFLOW
+        ? studioPro.app.model.nanoflows.load<Microflows.Nanoflow>(NANOFLOW, id)
+        : studioPro.app.model.microflows.load<Microflows.Microflow>(MICROFLOW, id);
+}
+
+export async function loadSettings(studioPro: StudioProApi): Promise<Settings> {
+    try {
+        return parseSettings(await studioPro.app.files.getFile(SETTINGS_FILE));
+    } catch {
+        return parseSettings(null);
+    }
+}
+
+export async function saveSettings(studioPro: StudioProApi, settings: Settings): Promise<void> {
+    await studioPro.app.files.putFile(SETTINGS_FILE, JSON.stringify(settings, null, 2) + "\n");
+}
+
+/** Font of the variable label under an activity, as Studio Pro's microflow editor draws it (`--default-font-size`). */
+const LABEL_FONT = "11px 'Segoe UI'";
+let labelsMeasured = false;
+
+/** Measures variable names with a canvas in the extension's web view, instead of the rough estimate. */
+function measureLabelsWithCanvas() {
+    if (labelsMeasured) return;
+    labelsMeasured = true;
+    try {
+        const context = new OffscreenCanvas(1, 1).getContext("2d");
+        if (!context) return;
+        context.font = LABEL_FONT;
+        useTextMeasurer(text => context.measureText(text).width);
+    } catch (error) {
+        console.error("MxLint: cannot measure text, using an estimate.", error);
+    }
+}
+
+export type FixResult = "fixed" | "unchanged" | "failed";
+
+/**
+ * Fixes the layout of a flow and saves it, only when something actually changed. Failures are logged, and shown
+ * as well unless `silent` (auto-fix).
+ */
+export async function fixFlow(studioPro: StudioProApi, id: string, type: FlowType, silent = false): Promise<FixResult> {
+    const doc = await loadFlow(studioPro, id, type);
+    if (!doc) return "failed";
+    const settings = await loadSettings(studioPro);
+    measureLabelsWithCanvas();
+    try {
+        const labels = await buildLabels(studioPro, doc);
+        useLabels(obj => labels.get(obj.$ID));
+        const before = geometry(doc);
+        fixLayout(doc, settings);
+        if (geometry(doc) === before) return "unchanged";
+        await modelApi(studioPro, type).save(doc);
+        return "fixed";
+    } catch (error) {
+        console.error(`MxLint could not fix the layout of ${doc.name}.`, error);
+        if (!silent) await studioPro.ui.messageBoxes.show("error", `MxLint could not fix the layout of ${doc.name}.`, String(error));
+        return "failed";
+    }
+}
+
+/** Everything the fixer may change, so a fix that changes nothing is not saved (and does not trigger another fix). */
+function geometry(doc: FlowDocument): string {
+    const objects: unknown[] = [];
+    const collect = (list: Microflows.MicroflowObject[]) => {
+        for (const o of list) {
+            objects.push([o.$ID, o.relativeMiddlePoint, o.size]);
+            if (o.$Type === "Microflows$LoopedActivity") collect(o.objectCollection.objects);
+        }
+    };
+    collect(doc.objectCollection.objects);
+    const flows = doc.flows.map(f => {
+        const line = f.line.$Type === "Microflows$BezierCurve" ? [f.line.originControlVector, f.line.destinationControlVector] : [...f.line.segmentPositions];
+        return [f.$ID, f.originConnectionIndex, f.destinationConnectionIndex, line];
+    });
+    return JSON.stringify([objects, flows]);
+}
+
+/** Fixes the flow that is open in the editor, if any. */
+export async function fixActiveFlow(studioPro: StudioProApi): Promise<FixResult | "no-flow"> {
+    const active = await studioPro.ui.editors.getActiveDocument();
+    if (!active || !isFlowType(active.documentType)) return "no-flow";
+    return fixFlow(studioPro, active.documentId, active.documentType);
+}

@@ -1,0 +1,55 @@
+# MxLint
+
+Studio Pro 11.12+ web extension that lints and fixes the layout of microflows and nanoflows.
+
+## Rules
+
+| Flow | Rule |
+|---|---|
+| Happy flow (normal flow, `true` outcome, continuation of a branch) | Leaves the right side, enters the left side, horizontally aligned, edge-to-edge gap = arrow length. May be longer when it enters a decision whose unhappy flow drops straight into a merge |
+| Unhappy flow (error handler, `false` outcome) | Straight down (bottom → top), or straight up when down is not possible, gap = arrow length |
+| Enumeration / inheritance outcomes | Not checked; the fixer keeps their offset from the decision |
+| Flows into a merge | Direction and length not checked (rejoins and loop-backs) |
+| Any flow except enumeration outcomes | May not run through another object (for curved lines, the curve as Studio Pro draws it) |
+
+Activities that show the name of the variable they create (retrieve, create, calls that use their return value, ...)
+get `variableLabelGap` extra space underneath: vertical arrows out of them start below the label. A name wider than its
+activity makes the arrows on either side longer by what sticks out, so neighbouring labels keep an arrow length apart.
+Like Studio Pro, the label is two lines: the variable name and its type (e.g. "List of Order"); the wider one counts,
+measured in the editor's 11px Segoe UI, so the visible texts end up one arrow length apart. When a type cannot be worked out, the longest likely text is assumed. Other
+objects only need to keep clear of a label, not a full arrow length.
+
+Settings live in `mxlint.json` in the app directory (commit it so the team shares them):
+
+```json
+{ "arrowLength": 20, "decisionArrowLength": 50, "tolerance": 2, "autoFix": true, "autoFixDelay": 1.5, "variableLabelGap": 30, "keepAnnotationsInLoops": true, "fixHappyPath": true, "shortBranchActions": 3 }
+```
+
+## Usage
+
+- **Auto-fix** (on by default): Studio Pro has no save event for extensions, so the flow in the active editor is
+  fixed once you have not changed it for `autoFixDelay` seconds (default 1.5). Undo/redo does not trigger a fix, so an undone fix stays undone until
+  your next edit. Objects that are not connected yet are left where they are.
+- **Fix by hand**: right-click a microflow/nanoflow in the App Explorer and choose *Fix layout*; or
+  *Extensions > MxLint > Fix layout of active flow*, or the button in the settings panel. Undo reverts a fix.
+  Studio Pro does not show extension menus when right-clicking inside the microflow editor.
+- **Settings panel**: *Extensions > MxLint > Settings* — auto-fix switch and delay, arrow lengths, variable name space, tolerance, and a reset to the defaults.
+
+The Studio Pro extension API has no way to register keyboard shortcuts, so there is none.
+
+The fixer keeps the start event in place, walks the happy path to the right, puts each unhappy branch below its origin
+(further down past anything in the way, and above only when nothing below fits), places merges where their lines are straightest and clear
+of other objects, lowers a branch row when its line back into a merge would pass under a loop or other object, shapes
+curved arrows along that route, and sizes loops tightly (20px padding, contents beside or below the iterator, whichever
+is smaller). Parameters, annotations and enumeration outcomes keep their
+position relative to the flow.
+
+## Build & install
+
+```sh
+npm install
+MX_APP_DIR="C:/path/to/MyApp" npm run build   # copies dist/mxlint into <app>/extensions/mxlint
+npm test
+```
+
+Start Studio Pro with `--enable-extension-development` (or enable *Extension Development* in Preferences) and open the app.
