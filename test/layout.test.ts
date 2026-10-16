@@ -784,3 +784,36 @@ test("a short false branch stands straight below its decision, end event include
     assert.ok(a1.relativeMiddlePoint.y < a2.relativeMiddlePoint.y && a2.relativeMiddlePoint.y < a3.relativeMiddlePoint.y && a3.relativeMiddlePoint.y < branchEnd.relativeMiddlePoint.y);
     assert.deepEqual(lintFlowDocument(mf, three), []);
 });
+
+test("a U-turn goes over the top when a branch row blocks the way underneath", () => {
+    // From a screenshot: the first decision's false branch runs right underneath the second decision, whose false
+    // outcome U-turns to the merge after the loop. Underneath is blocked straight away, so it goes over instead.
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const first = b.decision(150, 0);
+    const second = b.decision(300, 0);
+    const loop = b.loop(700, 0, 600, 160);
+    b.activity(100, 80, loop.objectCollection.objects);
+    const merge = b.merge(1100, 0);
+    const end = b.end(1200, 0);
+    const c1 = b.activity(150, 150), c2 = b.activity(300, 150), c3 = b.activity(450, 150);
+    const cEnd = b.end(600, 150);
+    b.flow(start, first, { bezier: true });
+    b.flow(first, second, { caseValue: "true", bezier: true });
+    b.flow(second, loop, { caseValue: "true", bezier: true });
+    b.flow(loop, merge, { bezier: true });
+    b.flow(merge, end, { bezier: true });
+    b.flow(first, c1, { caseValue: "false", origin: 2, destination: 0, bezier: true });
+    b.flow(c1, c2, { bezier: true });
+    b.flow(c2, c3, { bezier: true });
+    b.flow(c3, cEnd, { bezier: true });
+    const u = b.flow(second, merge, { caseValue: "false", origin: 2, destination: 2, bezier: true });
+    const mf = b.build();
+    const short = { ...settings, shortBranchActions: 2 };
+
+    fixLayout(mf, short);
+
+    assert.deepEqual([u.originConnectionIndex, u.destinationConnectionIndex], [0, 0], "over the top");
+    const messages = lintFlowDocument(mf, short).map(v => v.message);
+    assert.ok(!messages.some(m => m.includes("runs through")), messages.join("; "));
+});

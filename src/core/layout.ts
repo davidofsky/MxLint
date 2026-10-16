@@ -227,7 +227,7 @@ function uTurnDepth(a: Point, b: Point, side: number, obstacles: Rect[], arrowLe
  * Control points for a U-turn curve that clears every obstacle by half an arrow length: starting below the deepest
  * object between the ends, it dips further until the curve itself (whose sides slant) is clear, within a limit.
  */
-function uTurnCurve(a: Point, b: Point, side: number, obstacles: Rect[], arrowLength: number): { p1: Point; p2: Point } {
+function uTurnCurve(a: Point, b: Point, side: number, obstacles: Rect[], arrowLength: number): { p1: Point; p2: Point; clear: boolean } {
     const margin = arrowLength / 2;
     const inflated = obstacles.map(r => ({ left: r.left - margin, right: r.right + margin, top: r.top - margin, bottom: r.bottom + margin }));
     const first = uTurnDepth(a, b, side, obstacles, arrowLength);
@@ -239,10 +239,26 @@ function uTurnCurve(a: Point, b: Point, side: number, obstacles: Rect[], arrowLe
     // Deep enough for a curve under a tall loop: up to 16 steps of one arrow length.
     for (let attempt = 0, depth = first; attempt < 16; attempt++, depth += arrowLength) {
         const controls = controlsAt(depth);
-        if (!inflated.some(r => routeCrosses(cubicPoints(a, controls.p1, controls.p2, b), r))) return controls;
+        if (!inflated.some(r => routeCrosses(cubicPoints(a, controls.p1, controls.p2, b), r))) return { ...controls, clear: true };
     }
     // Nothing clears it (something sits right where the line has to go): keep a sensible depth.
-    return controlsAt(first);
+    return { ...controlsAt(first), clear: false };
+}
+
+/**
+ * A U-turn between two objects on the side it was planned on, or around the opposite side (e.g. over the top instead of
+ * underneath) when something blocks the planned side and the other side is clear.
+ */
+function bestUTurn(from: MfObject, fromAt: Point, to: MfObject, toAt: Point, side: number, obstacles: Rect[], arrowLength: number) {
+    const attempt = (s: number) => {
+        const a = attachPoint(from, s, fromAt);
+        const b = attachPoint(to, s, toAt);
+        return { side: s, a, b, ...uTurnCurve(a, b, s, obstacles, arrowLength) };
+    };
+    const planned = attempt(side);
+    if (planned.clear) return planned;
+    const other = attempt((side + 2) % 4);
+    return other.clear ? other : planned;
 }
 
 /** Points along a cubic curve from `a` to `b` with control points `p1` and `p2`. */
@@ -518,7 +534,8 @@ class Placer {
         const level = this.mainInput(inputs).level;
         const score = (points: Point[]) => points.map(p => ({ p, cost: this.mergeCost(id, p, inputs) })).sort((a, b) => a.cost - b.cost);
         let candidates = score(this.mergeCandidates(id, inputs));
-        if (candidates.length > 0 && candidates[0].cost >= CROSSING_COST) candidates = score(this.mergeCandidates(id, inputs, true));
+        // When every usual spot has a line through something, or only works by going over the top, look further right.
+        if (candidates.length > 0 && candidates[0].cost >= ABOVE_COST) candidates = score(this.mergeCandidates(id, inputs, true));
         for (const { p } of candidates) {
             if (this.tryLayout(id, p, level)) {
                 this.alignUnhappyInput(id, inputs, p);
@@ -640,11 +657,16 @@ class Placer {
         const others = [...this.placed].filter(([n]) => n !== fromId && n !== toId);
         let route: Point[];
         let margin: number;
+        let flipCost = 0;
         if (originSide === destinationSide) {
-            // A U-turn becomes one curve with slanted sides: check that curve, exactly as updateFlows will draw it.
-            const u = uTurnCurve(a, b, originSide, others.map(([n, q]) => drawnRect(this.obj(n), q)), this.arrowLength);
-            route = cubicPoints(a, u.p1, u.p2, b);
+            // A U-turn becomes one curve with slanted sides: check that curve, exactly as updateFlows will draw it, on
+            // whichever side (under or over) it will take.
+            const obstacles = others.map(([n, q]) => drawnRect(this.obj(n), q));
+            const u = bestUTurn(this.obj(fromId), from, this.obj(toId), to, originSide, obstacles, this.arrowLength);
+            route = cubicPoints(u.a, u.p1, u.p2, u.b);
             margin = this.arrowLength / 2;
+            // Going around the other side (over instead of under) is a way out, not a preference.
+            if (u.side !== originSide) flipCost = ABOVE_COST;
         } else {
             route = routeBetween(a, originSide, b, destinationSide, this.arrowLength + 1);
             // Lines keep an arrow length of clearance from other objects, like objects in neighbouring rows do.
@@ -661,7 +683,7 @@ class Placer {
         const dx = Math.abs(to.x - from.x);
         const dy = Math.abs(to.y - from.y);
         const straight = dx <= this.tolerance || dy <= this.tolerance;
-        return dx + dy + (straight ? 0 : BEND_COST) + (crosses ? CROSSING_COST : 0);
+        return dx + dy + (straight ? 0 : BEND_COST) + (crosses ? CROSSING_COST : 0) + flipCost;
     }
 
     /**
@@ -860,8 +882,17 @@ function updateFlows(graph: Graph, settings: Settings, moved: Set<string>) {
             flow.destinationConnectionIndex = sides[1];
             changed = true;
         }
-        // A U-turn's curve depends on everything between its ends, so it is shaped again even when its ends stay put.
+        // A U-turn's curve depends on everything between its ends, so it is shaped again even when its ends stay put,
+        // and goes around the other side (over instead of under) when only that side is clear.
         const uTurn = flow.originConnectionIndex === flow.destinationConnectionIndex;
+        if (uTurn && !keptDirection && flow.line.$Type === "Microflows$BezierCurve") {
+            const best = bestUTurn(origin, origin.relativeMiddlePoint, destination, destination.relativeMiddlePoint, flow.originConnectionIndex, uTurnObstacles(graph, origin, destination), settings.arrowLength);
+            if (best.side !== flow.originConnectionIndex) {
+                flow.originConnectionIndex = best.side;
+                flow.destinationConnectionIndex = best.side;
+                changed = true;
+            }
+        }
         if (!changed && !(uTurn && flow.line.$Type === "Microflows$BezierCurve")) continue;
         if (flow.line.$Type === "Microflows$OrthogonalPath" && flow.line.segmentPositions.length > 0) {
             flow.line.segmentPositions = [];
@@ -880,6 +911,14 @@ function updateFlows(graph: Graph, settings: Settings, moved: Set<string>) {
  * both control points on the corner of an L, at the turns of an S, or below/above both ends of a U. A straight arrow
  * keeps Studio Pro's own short vectors. Control points are relative to the end they belong to.
  */
+/** What a U-turn between two objects must keep clear of: every other object (with its labels) in the same container. */
+function uTurnObstacles(graph: Graph, origin: MfObject, destination: MfObject): Rect[] {
+    const container = graph.nodes.get(origin.$ID)!.container;
+    return [...graph.nodes.values()]
+        .filter(n => n.container === container && n.obj !== origin && n.obj !== destination && isFlowObject(n.obj))
+        .map(n => drawnRect(n.obj, n.obj.relativeMiddlePoint));
+}
+
 function bezierVectors(flow: SequenceFlow, origin: MfObject, destination: MfObject, settings: Settings, graph: Graph): [Size, Size] {
     const a = attachPoint(origin, flow.originConnectionIndex);
     const b = attachPoint(destination, flow.destinationConnectionIndex);
@@ -890,11 +929,7 @@ function bezierVectors(flow: SequenceFlow, origin: MfObject, destination: MfObje
     const vector = (from: Point, to: Point): Size => ({ width: Math.round(to.x - from.x), height: Math.round(to.y - from.y) });
     if (flow.originConnectionIndex === flow.destinationConnectionIndex) {
         // A U-turn passes below (or beside) everything between its ends.
-        const container = graph.nodes.get(origin.$ID)!.container;
-        const obstacles = [...graph.nodes.values()]
-            .filter(n => n.container === container && n.obj !== origin && n.obj !== destination && isFlowObject(n.obj))
-            .map(n => drawnRect(n.obj, n.obj.relativeMiddlePoint));
-        const u = uTurnCurve(a, b, flow.originConnectionIndex, obstacles, settings.arrowLength);
+        const u = uTurnCurve(a, b, flow.originConnectionIndex, uTurnObstacles(graph, origin, destination), settings.arrowLength);
         return [vector(a, u.p1), vector(b, u.p2)];
     }
     const route = routeBetween(a, flow.originConnectionIndex, b, flow.destinationConnectionIndex);
