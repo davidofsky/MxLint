@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Microflows } from "@mendix/extensions-api";
-import { bezierPoints, buildGraph, rectAt, useLabels } from "../src/core/graph";
+import { bezierPoints, buildGraph, rectAt, useLabels, useTextMeasurer } from "../src/core/graph";
 import { fixLayout } from "../src/core/layout";
 import { lintFlowDocument } from "../src/core/lint";
 import { DEFAULT_SETTINGS } from "../src/core/settings";
@@ -47,7 +47,7 @@ test("lays out a messy happy path left to right with 50px arrows", () => {
     }
 });
 
-test("error handlers both go down, the second one lower when the first one's branch is in the way", () => {
+test("error handlers both go down, each short branch straight below its activity", () => {
     const b = new FlowBuilder();
     const start = b.start(0, 0);
     const a1 = b.activity(500, 500);
@@ -70,14 +70,13 @@ test("error handlers both go down, the second one lower when the first one's bra
 
     assertNoOverlaps(mf);
     assert.deepEqual(result.warnings, []);
-    // a2's branch is laid out first (deepest first) and takes the row below; a1's branch runs into it there, so it goes
-    // further down instead of up. Only that longer arrow is reported.
+    // Each short branch stands straight below its activity, so neither is in the other's way.
     const directions = [e1, e2].map(f => (f.originConnectionIndex === 2 ? "down" : "up"));
     assert.deepEqual(directions, ["down", "down"]);
-    assert.ok(log1.relativeMiddlePoint.y > log2.relativeMiddlePoint.y, "a1's branch sits below a2's");
-    const findings = lintFlowDocument(mf, settings);
-    assert.deepEqual(findings.map(v => v.elementId), [e1.$ID]);
-    assert.match(findings[0].message, /^Error handler flow is \d+px long/);
+    assert.equal(log1.relativeMiddlePoint.y, log2.relativeMiddlePoint.y);
+    assert.equal(err1.relativeMiddlePoint.x, log1.relativeMiddlePoint.x);
+    assert.equal(err2.relativeMiddlePoint.x, log2.relativeMiddlePoint.x);
+    assert.deepEqual(lintFlowDocument(mf, settings), []);
 });
 
 test("false branch goes down and rejoins straight up into the merge", () => {
@@ -816,4 +815,111 @@ test("a U-turn goes over the top when a branch row blocks the way underneath", (
     assert.deepEqual([u.originConnectionIndex, u.destinationConnectionIndex], [0, 0], "over the top");
     const messages = lintFlowDocument(mf, short).map(v => v.message);
     assert.ok(!messages.some(m => m.includes("runs through")), messages.join("; "));
+});
+
+test("a short branch after an error handler runs straight down, end event included", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const call = b.activity(200, 0);
+    const end = b.end(400, 0);
+    const log = b.activity(200, 200);
+    const errorEnd = b.end(400, 200); // drawn to the right
+    b.flow(start, call);
+    b.flow(call, end);
+    b.flow(call, log, { errorHandler: true, origin: 2, destination: 0 });
+    const last = b.flow(log, errorEnd);
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    assert.deepEqual(lintFlowDocument(mf, settings), []);
+    assert.equal(log.relativeMiddlePoint.x, call.relativeMiddlePoint.x);
+    assert.equal(errorEnd.relativeMiddlePoint.x, log.relativeMiddlePoint.x, "end event straight below");
+    assert.deepEqual([last.originConnectionIndex, last.destinationConnectionIndex], [2, 0]);
+});
+
+test("a short branch after an object type outcome continues in the direction it was drawn", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const split = b.decision(200, 0);
+    Object.assign(split, { $Type: "Microflows$InheritanceSplit" });
+    const sideways = b.activity(400, 0);
+    const sidewaysEnd = b.end(500, 100); // drawn below
+    const below = b.activity(200, 200);
+    const belowEnd = b.end(400, 200); // drawn to the right
+    const inheritance = (entity: string) => ({ caseValues: [{ $ID: entity, $Type: "Microflows$InheritanceCase", value: entity }] });
+    b.flow(start, split);
+    Object.assign(b.flow(split, sideways), inheritance("Shop.Car"));
+    b.flow(sideways, sidewaysEnd);
+    Object.assign(b.flow(split, below, { origin: 2, destination: 0 }), inheritance("Shop.Bike"));
+    const last = b.flow(below, belowEnd);
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    assert.deepEqual(lintFlowDocument(mf, settings), []);
+    assert.equal(belowEnd.relativeMiddlePoint.x, below.relativeMiddlePoint.x, "drawn below: end event straight below");
+    assert.deepEqual([last.originConnectionIndex, last.destinationConnectionIndex], [2, 0]);
+    assert.equal(sidewaysEnd.relativeMiddlePoint.y, sideways.relativeMiddlePoint.y, "drawn sideways: continues on the row");
+});
+
+test("branches next to each other may stand closer than an arrow length, as no arrow runs between them", () => {
+    const narrow = { ...settings, arrowLength: 20 };
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const a1 = b.activity(200, 0);
+    const a2 = b.activity(400, 0);
+    const end = b.end(600, 0);
+    const log1 = b.activity(200, 150);
+    const log2 = b.activity(400, 150);
+    for (const log of [log1, log2]) log.size.width = 130; // 10px wider than the activities above them
+    const end1 = b.end(200, 250);
+    const end2 = b.end(400, 250);
+    b.flow(start, a1);
+    b.flow(a1, a2);
+    b.flow(a2, end);
+    b.flow(a1, log1, { errorHandler: true, origin: 2, destination: 0 });
+    b.flow(log1, end1, { origin: 2, destination: 0 });
+    b.flow(a2, log2, { errorHandler: true, origin: 2, destination: 0 });
+    b.flow(log2, end2, { origin: 2, destination: 0 });
+    const mf = b.build();
+
+    fixLayout(mf, narrow);
+
+    assertNoOverlaps(mf);
+    assert.equal(log1.relativeMiddlePoint.y, log2.relativeMiddlePoint.y, "side by side on one row");
+    assert.deepEqual(lintFlowDocument(mf, narrow), []);
+});
+
+test("labels next to each other may also stand a few pixels apart", () => {
+    const narrow = { ...settings, arrowLength: 20 };
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const a1 = b.activity(200, 0);
+    const a2 = b.activity(400, 0);
+    const end = b.end(600, 0);
+    const log1 = b.activity(200, 150);
+    const log2 = b.activity(400, 150);
+    const end1 = b.end(200, 250);
+    const end2 = b.end(400, 250);
+    b.flow(start, a1);
+    b.flow(a1, a2);
+    b.flow(a2, end);
+    b.flow(a1, log1, { errorHandler: true, origin: 2, destination: 0 });
+    b.flow(log1, end1, { origin: 2, destination: 0 });
+    b.flow(a2, log2, { errorHandler: true, origin: 2, destination: 0 });
+    b.flow(log2, end2, { origin: 2, destination: 0 });
+    const mf = b.build();
+    // Return value labels 136px wide under end events whose middles are 140px apart: 4px between them.
+    useLabels(obj => (obj === end1 || obj === end2 ? { name: "empty", type: "List of ArticleSelectHelper" } : undefined));
+    useTextMeasurer(text => (text.startsWith("List") ? 136 : 30));
+    try {
+        fixLayout(mf, narrow);
+    } finally {
+        useLabels();
+        useTextMeasurer(text => text.length * 7);
+    }
+
+    assert.equal(log1.relativeMiddlePoint.y, log2.relativeMiddlePoint.y, "side by side on one row");
+    assert.equal(end1.relativeMiddlePoint.y, end2.relativeMiddlePoint.y);
 });

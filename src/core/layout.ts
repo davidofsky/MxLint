@@ -1,6 +1,6 @@
 import type { Microflows, Primitives } from "@mendix/extensions-api";
 import {
-    attachPoint, BOTTOM, buildGraph, classify, drawnRect, FlowDocument, Graph, isBranchEnd, iteratorZone, isCustomCase, isFlowObject, isUnhappy, labelHeight, labelOverflow, labelRect, LEFT, MfObject, Point, rectAt, Rect,
+    attachPoint, BOTTOM, buildGraph, classify, drawnRect, FlowDocument, Graph, isBranchEnd, iteratorZone, runsSideways, shortBranchStart, isCustomCase, isFlowObject, isUnhappy, labelHeight, labelOverflow, labelRect, LEFT, MfObject, Point, rectAt, Rect,
     RIGHT, ROOT, routeBetween, routeCrosses, SequenceFlow, SIDE_DIRECTIONS, spacingRect, TOP
 } from "./graph";
 import { arrowLengthFrom, Settings } from "./settings";
@@ -30,6 +30,8 @@ const MERGE = "Microflows$ExclusiveMerge";
 const MAX_ATTEMPTS = 20000;
 /** How close other objects may come to a variable name label. */
 const LABEL_MARGIN = 8;
+/** Gap between unconnected objects side by side, where no arrow runs between them. */
+const SIDE_MARGIN = 2;
 /** Space between a loop's border and its contents. */
 const LOOP_PADDING = 20;
 
@@ -276,9 +278,28 @@ function cubicPoints(a: Point, p1: Point, p2: Point, b: Point, steps = 24): Poin
 }
 
 /** With fixing the happy path switched off, a decision's true and false outcomes keep the layout the developer drew. */
+/**
+ * With fixing the happy path off, the flows inside a short branch after a decision outcome keep their drawn direction,
+ * like the outcome itself; a branch after an error handler is still tidied.
+ */
+function keepsBranchDirection(flow: SequenceFlow, graph: Graph, settings: Settings): boolean {
+    if (settings.fixHappyPath) return false;
+    const start = shortBranchStart(flow, graph);
+    return !!start && !start.isErrorHandler;
+}
+
 function keepsDecisionOutcome(flow: SequenceFlow, settings: Settings): boolean {
     const caseValue = flow.caseValues[0];
     return !settings.fixHappyPath && caseValue?.$Type === "Microflows$EnumerationCase" && (caseValue.value === "true" || caseValue.value === "false");
+}
+
+/**
+ * Whether a variable name label comes too close to an object or another label: within a small margin above or below
+ * it, within a few pixels beside it.
+ */
+function tooClose(label: Rect, other: Rect): boolean {
+    const sideBySide = label.top < other.bottom && other.top < label.bottom;
+    return distance(label, other) < (sideBySide ? SIDE_MARGIN : LABEL_MARGIN);
 }
 
 /** Shortest distance between two rectangles (0 when they touch or overlap). */
@@ -420,9 +441,9 @@ class Placer {
             if (!this.ids.has(flow.destination) || this.placed.has(flow.destination)) continue;
             if (this.obj(flow.destination).$Type === "Microflows$ExclusiveMerge") this.pendingMerges.add(flow.destination);
             else if (keepsDecisionOutcome(flow, this.settings)) (isUnhappy(flow) ? keptFalse : keptTrue).push(flow);
-            else if (!this.settings.fixHappyPath && isBranchEnd(flow, this.graph)) keptFalse.push(flow);
+            else if (keepsBranchDirection(flow, this.graph, this.settings)) keptFalse.push(flow);
             else if (isCustomCase(flow)) custom.push(flow);
-            else if (isUnhappy(flow) || isBranchEnd(flow, this.graph)) branches.push(flow);
+            else if (isUnhappy(flow) || this.continuesBranch(flow)) branches.push(flow);
             else forward.push(flow);
         }
         // Only one flow can continue on the same row; any extra keeps its current relative position.
@@ -459,6 +480,12 @@ class Placer {
         return true;
     }
 
+    /** A flow inside a short branch that goes down (or up), not one drawn sideways from its decision. */
+    private continuesBranch(flow: SequenceFlow): boolean {
+        const start = shortBranchStart(flow, this.graph);
+        return !!start && !runsSideways(start, this.graph, id => this.placed.get(id) ?? this.obj(id).relativeMiddlePoint);
+    }
+
     /**
      * Down first, also further down past whatever is in the way; up only when nothing below fits. With `preferUp` (the
      * rest of a branch that goes up) up comes first. With `drawnUp` (the developer drew the branch upward) the branch only
@@ -472,6 +499,9 @@ class Placer {
         const pastObstacles = this.belowObstacles(id, { x: p.x, y: down });
         const downwards = pastObstacles === undefined ? [down] : [down, pastObstacles];
         for (let row = 1; row <= MAX_EXTRA_ROWS; row++) downwards.push(Math.max(down, pastObstacles ?? down) + row * this.arrowLength);
+        // Below everything there is always room: going up is only for when that does not work out either.
+        const belowAll = this.belowEverything(id);
+        if (belowAll > downwards[downwards.length - 1]) downwards.push(belowAll);
         const nearby = downwards.filter(y => y <= down + this.gap(originId));
         const candidates = preferUp
             ? [up, ...downwards]
@@ -797,6 +827,15 @@ class Placer {
         return seen;
     }
 
+    /** The height at which an object stands one arrow length below every object placed so far, and their labels. */
+    private belowEverything(id: string): number {
+        let bottom = -Infinity;
+        for (const [otherId, q] of this.placed) {
+            bottom = Math.max(bottom, rectAt(this.obj(otherId), q).bottom, labelRect(this.obj(otherId), q)?.bottom ?? -Infinity);
+        }
+        return bottom + this.arrowLength + this.above(id);
+    }
+
     /**
      * The first spot straight below `p` where the object no longer runs into anything (keeping an arrow length from
      * boxes and a small margin from labels), or undefined when `p` is free already or nothing is found within a few rows.
@@ -810,8 +849,8 @@ class Placer {
             for (const [otherId, q] of this.placed) {
                 const other = rectAt(this.obj(otherId), q);
                 const label = labelRect(this.obj(otherId), q);
-                const hitsBox = distance(other, box) < this.arrowLength || (ownLabel !== undefined && distance(other, ownLabel) < LABEL_MARGIN);
-                const hitsLabel = label !== undefined && (distance(label, box) < LABEL_MARGIN || (ownLabel !== undefined && distance(label, ownLabel) < LABEL_MARGIN));
+                const hitsBox = distance(other, box) < this.requiredDistance(id, otherId, box, other) || (ownLabel !== undefined && tooClose(other, ownLabel));
+                const hitsLabel = label !== undefined && (tooClose(label, box) || (ownLabel !== undefined && tooClose(label, ownLabel)));
                 if (hitsBox) clearY = Math.max(clearY ?? -Infinity, other.bottom + this.arrowLength + this.above(id));
                 if (hitsLabel) clearY = Math.max(clearY ?? -Infinity, label!.bottom + LABEL_MARGIN + this.above(id));
             }
@@ -823,19 +862,31 @@ class Placer {
 
     /**
      * Objects overlap, or their boxes are closer than `minDistance` (by default one arrow length), or a variable name
-     * label comes within a small margin of another object or label.
+     * label comes within a small margin of another object or label. Side by side (overlapping in height), objects that
+     * are not connected only need a few pixels: no arrow runs between them.
      */
     private collides(id: string, p: Point, minDistance = this.arrowLength): boolean {
         const a = rectAt(this.obj(id), p);
         const aLabel = labelRect(this.obj(id), p);
         for (const [otherId, q] of this.placed) {
             const b = rectAt(this.obj(otherId), q);
-            if (distance(a, b) < minDistance || (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom)) return true;
+            if (distance(a, b) < this.requiredDistance(id, otherId, a, b, minDistance) || (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom)) return true;
             const bLabel = labelRect(this.obj(otherId), q);
-            if (aLabel && (distance(aLabel, b) < LABEL_MARGIN || (bLabel && distance(aLabel, bLabel) < LABEL_MARGIN))) return true;
-            if (bLabel && distance(bLabel, a) < LABEL_MARGIN) return true;
+            if (aLabel && (tooClose(aLabel, b) || (bLabel && tooClose(aLabel, bLabel)))) return true;
+            if (bLabel && tooClose(bLabel, a)) return true;
         }
         return false;
+    }
+
+    /** How far apart two boxes must be: `minDistance`, or a few pixels for unconnected objects side by side. */
+    private requiredDistance(id: string, otherId: string, a: Rect, b: Rect, minDistance = this.arrowLength): number {
+        const sideBySide = a.top < b.bottom && b.top < a.bottom;
+        if (!sideBySide || this.connected(id, otherId)) return minDistance;
+        return Math.min(minDistance, SIDE_MARGIN);
+    }
+
+    private connected(id: string, otherId: string): boolean {
+        return (this.graph.outgoing.get(id) ?? []).some(f => f.destination === otherId) || (this.graph.incoming.get(id) ?? []).some(f => f.origin === otherId);
     }
 
     private obj(id: string) {
@@ -871,7 +922,7 @@ function updateFlows(graph: Graph, settings: Settings, moved: Set<string>) {
         // outcomes when fixing the happy path is switched off.
         if (!origin || !destination || isCustomCase(flow)) continue;
         // Decision outcomes kept in their drawn direction keep their sides; only their curve follows the new distance.
-        const keptDirection = keepsDecisionOutcome(flow, settings) || (!settings.fixHappyPath && isBranchEnd(flow, graph));
+        const keptDirection = keepsDecisionOutcome(flow, settings) || keepsBranchDirection(flow, graph, settings);
 
         let changed = moved.has(flow.origin) || moved.has(flow.destination);
         const sides = keptDirection

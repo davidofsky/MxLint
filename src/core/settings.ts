@@ -14,7 +14,10 @@ export interface Settings {
     keepAnnotationsInLoops: boolean;
     /** Lay out decisions' true and false outcomes; when off, they keep the layout the developer drew. */
     fixHappyPath: boolean;
-    /** A false outcome with at most this many actions before its end event runs straight down (0: never). */
+    /**
+     * A false outcome, error handler, or enumeration or object type outcome with at most this many actions before its
+     * end event runs straight down as a whole (0: never).
+     */
     shortBranchActions: number;
 }
 
