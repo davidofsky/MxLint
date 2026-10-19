@@ -8,6 +8,7 @@ Studio Pro 11.12+ web extension that lints and fixes the layout of microflows an
 |---|---|
 | Happy flow (normal flow, `true` outcome, continuation of a branch) | Leaves the right side, enters the left side, horizontally aligned, edge-to-edge gap = arrow length. May be longer when it enters a decision whose unhappy flow drops straight into a merge |
 | Unhappy flow (error handler, `false` outcome) | Straight down (bottom → top), or straight up when down is not possible, gap = arrow length |
+| Short branch (`false` outcome, error handler, or enumeration / object type outcome, then at most `shortBranchActions` actions and an end event) | The flows inside it continue straight down (or up) as well, end event included. After an enumeration or object type outcome only when its first object was drawn straight below or above the decision; drawn to the side, it continues to the side. A branch that finds no room within a few rows below goes below everything else before it goes up |
 | Enumeration / inheritance outcomes | Not checked; the fixer keeps their offset from the decision |
 | Flows into a merge | Direction and length not checked (rejoins and loop-backs) |
 | Any flow except enumeration outcomes | May not run through another object (for curved lines, the curve as Studio Pro draws it) |

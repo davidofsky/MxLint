@@ -106,7 +106,7 @@ test("the end event of a short false branch must go down as well", () => {
     assert.deepEqual(lintFlowDocument(c.build(), settings), []);
 });
 
-test("false branches longer than the short-branch limit, and error handler branches, still end to the right", () => {
+test("false branches longer than the short-branch limit still end to the right; short error handler branches run down", () => {
     const settings = { ...base, shortBranchActions: 1 };
     const b = new FlowBuilder();
     const split = b.decision(0, 0);
@@ -121,7 +121,7 @@ test("false branches longer than the short-branch limit, and error handler branc
     const errorEnd = b.end(720, 110);
     b.flow(act, log, { errorHandler: true, origin: 2, destination: 0 });
     b.flow(log, errorEnd);
-    assert.deepEqual(lintFlowDocument(b.build(), settings), []);
+    assert.deepEqual(lintFlowDocument(b.build(), settings).map(v => v.message), ["Flow should go straight down (or up when down is not possible)."]);
 });
 
 test("vertical gaps below an activity's variable name are measured from the label", () => {

@@ -153,7 +153,7 @@ export function renderPane(root: HTMLElement, settings: Settings, handlers: Pane
     const fixHappyToggle = el("label", "switch");
     fixHappyToggle.append(fixHappy, el("span"));
 
-    const shortBranch = numberInput(settings.shortBranchActions, 0, "Short false branch");
+    const shortBranch = numberInput(settings.shortBranchActions, 0, "Short branch");
     shortBranch.step = "1";
     shortBranch.onchange = () => {
         const value = Number(shortBranch.value);
@@ -191,7 +191,7 @@ export function renderPane(root: HTMLElement, settings: Settings, handlers: Pane
                 ),
                 row("Arrow length", "Gap between connected objects.", field(arrowLength)),
                 row("After a decision", "Arrows leaving a decision, which carry its outcome.", field(decisionArrowLength)),
-                row("Short false branch", "A false outcome with up to this many actions before its end event runs straight down.", field(shortBranch, "actions")),
+                row("Short branch", "A false outcome, error handler or object type outcome with up to this many actions before its end event runs straight down.", field(shortBranch, "actions")),
                 row("Variable name space", "Extra room below an activity's variable name.", field(labelGap)),
                 row("Tolerance", "Allowed deviation when checking.", field(tolerance)),
                 row("Keep annotations inside loops", "A loop grows to fit the annotations in it.", keepAnnotationsToggle)
@@ -213,7 +213,7 @@ export function renderPane(root: HTMLElement, settings: Settings, handlers: Pane
 function ruleItems(s: Settings): HTMLElement[] {
     const rules: [string, string][] = [
         ["Happy path", `Runs left to right: arrows leave the right side and enter the left side. They are ${s.arrowLength}px after an action and ${s.decisionArrowLength}px after a decision, which shows its outcome on the arrow.${s.fixHappyPath ? "" : " Decisions are the exception: their true and false outcomes keep the direction and distance you drew from the decision (fixing the happy path is off)."}`],
-        ["Unhappy path", `Error handlers and false outcomes go straight down, further down when something is in the way, and up only when there is no room below at all. A branch you drew upward stays up. ${s.shortBranchActions > 0 ? `A false outcome with up to ${s.shortBranchActions} action${s.shortBranchActions === 1 ? "" : "s"} before its end event runs straight down as a whole, end event included.` : ""}`],
+        ["Unhappy path", `Error handlers and false outcomes go straight down, further down when something is in the way, and up only when there is no room below at all. A branch you drew upward stays up. ${s.shortBranchActions > 0 ? `A false outcome or error handler with up to ${s.shortBranchActions} action${s.shortBranchActions === 1 ? "" : "s"} before its end event runs straight down as a whole, end event included. So does such a branch after an enumeration or object type outcome you drew straight below (or above) its decision; one drawn to the side continues to the side.` : ""}`],
         ["Your own layouts", "Enumeration and inheritance outcomes are yours to arrange: they keep their position relative to the decision, and their arrows are left alone."],
         ["Merges", "A merge goes where the lines into it are straightest and stay clear of other objects. A false outcome drops straight into its merge where possible, even if the decision moves right for it."],
         ["Labels", `Variable names under activities, and return values under end events, get ${s.variableLabelGap}px of room below them. A name wider than its activity makes the arrows beside it longer, so neighbouring labels stay an arrow length apart.`],

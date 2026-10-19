@@ -34,7 +34,7 @@ export interface Graph {
     incoming: Map<string, SequenceFlow[]>;
     /** Loops ordered innermost first. */
     loops: Microflows.LoopedActivity[];
-    /** A false outcome with at most this many actions before its end event runs straight down (see isBranchEnd). */
+    /** Short branches with at most this many actions before their end event run straight down (see shortBranchStart). */
     shortBranchActions: number;
 }
 
@@ -83,14 +83,21 @@ export function isCustomCase(flow: SequenceFlow): boolean {
     return caseValue?.$Type === "Microflows$EnumerationCase" && caseValue.value !== "true" && caseValue.value !== "false";
 }
 
-/**
- * A flow inside a short false branch: decision -false-> action -> ... -> action -> end event, with at most
- * `graph.shortBranchActions` actions, each with one way in and one way out. Those flows continue in the branch's
- * direction (down, or up) instead of going right, so the whole branch stands below its decision.
- */
+/** A flow inside a short branch (see `shortBranchStart`). */
 export function isBranchEnd(flow: SequenceFlow, graph: Graph): boolean {
+    return shortBranchStart(flow, graph) !== undefined;
+}
+
+/**
+ * For a flow inside a short branch, the flow that starts the branch. A short branch is a decision's false outcome, an
+ * error handler, or an enumeration or object type outcome, followed by at most `graph.shortBranchActions` actions
+ * (each with one way in and one way out) and an end event. The flows inside it continue in the branch's direction
+ * (down, or up) instead of going right, so the whole branch stands below (or above) where it starts. An enumeration or
+ * object type outcome the developer drew sideways continues sideways (see `runsSideways`).
+ */
+export function shortBranchStart(flow: SequenceFlow, graph: Graph): SequenceFlow | undefined {
     const max = graph.shortBranchActions;
-    if (max <= 0) return false;
+    if (max <= 0) return undefined;
     const isStep = (id: string) => {
         const node = graph.nodes.get(id)?.obj;
         return (
@@ -99,30 +106,48 @@ export function isBranchEnd(flow: SequenceFlow, graph: Graph): boolean {
             (graph.outgoing.get(id) ?? []).length === 1
         );
     };
-    if (!isStep(flow.origin)) return false;
-    // Back to the decision whose false outcome starts the branch.
+    if (!isStep(flow.origin)) return undefined;
+    // Back to the flow that starts the branch.
     let actions = 1;
+    let start: SequenceFlow;
     for (let current = flow.origin; ; ) {
         const into = graph.incoming.get(current)![0];
-        if (isUnhappy(into)) {
-            if (into.isErrorHandler || graph.nodes.get(into.origin)?.obj.$Type !== "Microflows$ExclusiveSplit") return false;
+        if (into.isErrorHandler || isCustomCase(into)) {
+            start = into;
             break;
         }
-        if (!isStep(into.origin) || ++actions > max) return false;
+        if (isUnhappy(into)) {
+            if (graph.nodes.get(into.origin)?.obj.$Type !== "Microflows$ExclusiveSplit") return undefined;
+            start = into;
+            break;
+        }
+        if (!isStep(into.origin) || ++actions > max) return undefined;
         current = into.origin;
     }
     // Forward to the end event.
     for (let current = flow.destination; ; ) {
         const type = graph.nodes.get(current)?.obj.$Type;
-        if (type === "Microflows$EndEvent" || type === "Microflows$ErrorEvent") return true;
-        if (!isStep(current) || ++actions > max) return false;
+        if (type === "Microflows$EndEvent" || type === "Microflows$ErrorEvent") return start;
+        if (!isStep(current) || ++actions > max) return undefined;
         current = graph.outgoing.get(current)![0].destination;
     }
 }
 
+/**
+ * Whether a short branch starting with an enumeration or object type outcome was drawn to the side: its first object is
+ * not straight below or above the decision (its middle outside the decision's width). Such a branch continues to the
+ * side. `at` gives positions, by default the current ones.
+ */
+export function runsSideways(start: SequenceFlow, graph: Graph, at = (id: string) => graph.nodes.get(id)!.obj.relativeMiddlePoint): boolean {
+    if (!isCustomCase(start)) return false;
+    const decision = graph.nodes.get(start.origin)!.obj;
+    return Math.abs(at(start.destination).x - at(start.origin).x) >= decision.size.width / 2;
+}
+
 export function classify(flow: SequenceFlow, graph: Graph): FlowKind {
     if (graph.nodes.get(flow.destination)?.obj.$Type === "Microflows$ExclusiveMerge") return "rejoin";
-    if (isUnhappy(flow) || isBranchEnd(flow, graph)) return "unhappy";
+    const start = shortBranchStart(flow, graph);
+    if (isUnhappy(flow) || (start && !runsSideways(start, graph))) return "unhappy";
     if (isCustomCase(flow)) return "custom";
     return "happy";
 }
