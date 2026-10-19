@@ -1,3 +1,4 @@
+import type { NameIssue } from "../core/naming";
 import { MIN_AUTO_FIX_DELAY, Settings } from "../core/settings";
 
 export interface PaneHandlers {
@@ -6,8 +7,18 @@ export interface PaneHandlers {
     onReset(): void;
 }
 
+/** A naming issue, with a way to rename it when MxLint may: resolves to an error message, or undefined when renamed. */
+export interface NameRow {
+    issue: NameIssue;
+    rename?: (newName: string) => Promise<string | undefined>;
+}
+
 export interface PaneView {
     setStatus(text: string, kind?: "ok" | "info" | "error"): void;
+    /** Shows the naming check's outcome: the issues, or a message when there is nothing to list. */
+    showNames(heading: string, rows: NameRow[] | string): void;
+    /** Shows that the names are being checked, with the previous outcome faded until the new one arrives. */
+    setNamesBusy(busy: boolean): void;
 }
 
 const STYLE = `
@@ -66,6 +77,27 @@ button:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--focus); }
 .how summary:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--focus); border-radius: 3px; }
 .rules { margin: 8px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 7px; color: var(--fg); }
 .rules strong { font-weight: 600; }
+.names { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--border); padding-top: 12px; }
+.names-title { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.busy { font-size: 11px; color: var(--muted); }
+.busy::before {
+    content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%;
+    border: 1.5px solid var(--muted); border-top-color: transparent; animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.names-list { display: flex; flex-direction: column; gap: 8px; transition: opacity 0.15s; }
+.names-list.stale { opacity: 0.45; }
+.issue { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; display: flex; flex-direction: column; gap: 4px; }
+.issue-name { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.issue-name code { font: 12px Consolas, "Cascadia Mono", monospace; word-break: break-all; }
+.tag { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.issue-fix { display: flex; gap: 6px; margin-top: 2px; }
+input[type=text] {
+    flex: 1; min-width: 0; padding: 4px 6px; font: 12px Consolas, "Cascadia Mono", monospace; color: var(--fg); background: var(--bg);
+    border: 1px solid var(--border); border-radius: 4px;
+}
+input[type=text]:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--focus); }
+button.small { padding: 3px 10px; }
 .status.ok { color: var(--ok); }
 .status.error { color: var(--error); }
 `;
@@ -175,29 +207,51 @@ export function renderPane(root: HTMLElement, settings: Settings, handlers: Pane
     const reset = el("button", "secondary", "Reset to defaults");
     reset.onclick = () => handlers.onReset();
 
+    const entityFirst = el("input") as HTMLInputElement;
+    entityFirst.type = "checkbox";
+    entityFirst.checked = settings.entityFirstVariables;
+    entityFirst.setAttribute("aria-label", "Variables start with their entity");
+    entityFirst.onchange = () => change({ entityFirstVariables: entityFirst.checked });
+    const entityFirstToggle = el("label", "switch");
+    entityFirstToggle.append(entityFirst, el("span"));
+
+    const busy = el("span", "busy", "Checking…");
+    busy.hidden = true;
+    const namesHeading = el("div", "subtitle");
+    const namesList = div("names-list");
+    const names = div("names",
+        div("", div("names-title", el("span", "title", "Names"), busy), namesHeading),
+        div("card", row("Variables start with their entity", "Logging_New rather than NewLogging. Off: variables are only checked for numbering (Order2).", entityFirstToggle)),
+        namesList
+    );
+
+    const layout = [
+        div("card",
+            row("Fix automatically", "Fixes the open flow once you stop changing it.", toggle),
+            row("Auto-fix delay", "Wait after your last change.", field(delay, "s")),
+            row(
+                "Fix the happy path",
+                "On: a decision's true outcome continues to the right and its false outcome goes down. Off: both keep the direction and distance you drew from the decision; everything else is still tidied.",
+                fixHappyToggle
+            ),
+            row("Arrow length", "Gap between connected objects.", field(arrowLength)),
+            row("After a decision", "Arrows leaving a decision, which carry its outcome.", field(decisionArrowLength)),
+            row("Short branch", "A false outcome, error handler or object type outcome with up to this many actions before its end event runs straight down.", field(shortBranch, "actions")),
+            row("Variable name space", "Extra room below an activity's variable name.", field(labelGap)),
+            row("Tolerance", "Allowed deviation when checking.", field(tolerance)),
+            row("Keep annotations inside loops", "A loop grows to fit the annotations in it.", keepAnnotationsToggle)
+        ),
+        div("actions", fix, reset, status),
+        details("How it works", rules)
+    ];
     root.replaceChildren(
         div("pane",
             div("",
                 div("header", el("span", "title", "MxLint"), badge),
-                el("div", "subtitle", "Keeps microflow and nanoflow layouts tidy.")
+                el("div", "subtitle", "Keeps microflow and nanoflow layouts tidy, and names following the conventions.")
             ),
-            div("card",
-                row("Fix automatically", "Fixes the open flow once you stop changing it.", toggle),
-                row("Auto-fix delay", "Wait after your last change.", field(delay, "s")),
-                row(
-                    "Fix the happy path",
-                    "On: a decision's true outcome continues to the right and its false outcome goes down. Off: both keep the direction and distance you drew from the decision; everything else is still tidied.",
-                    fixHappyToggle
-                ),
-                row("Arrow length", "Gap between connected objects.", field(arrowLength)),
-                row("After a decision", "Arrows leaving a decision, which carry its outcome.", field(decisionArrowLength)),
-                row("Short branch", "A false outcome, error handler or object type outcome with up to this many actions before its end event runs straight down.", field(shortBranch, "actions")),
-                row("Variable name space", "Extra room below an activity's variable name.", field(labelGap)),
-                row("Tolerance", "Allowed deviation when checking.", field(tolerance)),
-                row("Keep annotations inside loops", "A loop grows to fit the annotations in it.", keepAnnotationsToggle)
-            ),
-            div("actions", fix, reset, status),
-            details("How it works", rules)
+            ...layout,
+            names
         )
     );
 
@@ -205,6 +259,14 @@ export function renderPane(root: HTMLElement, settings: Settings, handlers: Pane
         setStatus(text, kind = "info") {
             status.className = `status ${kind}`;
             status.textContent = text;
+        },
+        showNames(heading, rows) {
+            namesHeading.textContent = heading;
+            namesList.replaceChildren(...(typeof rows === "string" ? (rows ? [el("div", "hint", rows)] : []) : rows.map(issueCard)));
+        },
+        setNamesBusy(isBusy) {
+            busy.hidden = !isBusy;
+            namesList.classList.toggle("stale", isBusy);
         }
     };
 }
@@ -227,6 +289,54 @@ function ruleItems(s: Settings): HTMLElement[] {
         item.append(el("strong", undefined, `${title}:`), " ", text);
         return item;
     });
+}
+
+const TARGETS: Record<NameIssue["target"], string> = { document: "Document", variable: "Variable", parameter: "Parameter", value: "Value" };
+
+function issueCard({ issue, rename }: NameRow): HTMLElement {
+    const card = div("issue", div("issue-name", el("code", undefined, issue.name), el("span", "tag", TARGETS[issue.target])), el("div", "hint", issue.message));
+    if (!rename && issue.target !== "document") return card;
+    const input = el("input") as HTMLInputElement;
+    input.type = "text";
+    input.value = issue.suggestion ?? issue.name;
+    input.setAttribute("aria-label", `New name for ${issue.name}`);
+    const feedback = el("div", "status");
+    if (rename) {
+        const button = el("button", "small", "Rename");
+        const apply = async () => {
+            button.setAttribute("disabled", "");
+            const error = await rename(input.value.trim());
+            feedback.className = "status error";
+            feedback.textContent = error ?? "";
+            button.removeAttribute("disabled");
+        };
+        button.onclick = apply;
+        input.onkeydown = event => void (event.key === "Enter" && apply());
+        card.append(div("issue-fix", input, button), feedback);
+        return card;
+    }
+    // Documents are renamed in Studio Pro, which updates everything that uses them.
+    const copy = el("button", "small", "Copy");
+    copy.onclick = async () => {
+        feedback.className = "status ok";
+        feedback.textContent = (await copyText(input)) ? "Copied. Select the document in the App Explorer, press F2 and paste." : "";
+        if (!feedback.textContent) {
+            feedback.className = "status error";
+            feedback.textContent = "Could not copy; select the text and press Ctrl+C.";
+        }
+    };
+    card.append(div("issue-fix", input, copy), feedback);
+    return card;
+}
+
+async function copyText(input: HTMLInputElement): Promise<boolean> {
+    try {
+        await navigator.clipboard.writeText(input.value);
+        return true;
+    } catch {
+        input.select();
+        return document.execCommand("copy");
+    }
 }
 
 function details(summary: string, content: HTMLElement): HTMLElement {

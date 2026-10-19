@@ -34,6 +34,29 @@ Settings live in `mxlint.json` in the app directory (commit it so the team share
 { "arrowLength": 20, "decisionArrowLength": 50, "tolerance": 2, "autoFix": true, "autoFixDelay": 1.5, "variableLabelGap": 30, "keepAnnotationsInLoops": true, "fixHappyPath": true, "shortBranchActions": 3 }
 ```
 
+## Names
+
+The MxLint pane checks the open document against the naming conventions (Plegt-Vos's, on top of
+[Mendix's](https://docs.mendix.com/refguide/naming-convention-best-practices/)) and lists what does not follow them,
+with a suggested name where one can be worked out. It checks again when you open another document or change this one.
+Variables are renamed from the pane. A document's suggested name can be copied, to rename it in the App Explorer (F2):
+the extension API cannot rename a document the way Studio Pro does, updating everything that uses it.
+
+- **Microflows and nanoflows:** `{Prefix}_{Entity}_{Purpose}` with a known prefix in capitals (ACT_, SUB_, DSS_, DSL_,
+  FOC_, VAL_, OCH_, OEN_, OLE_, BCO_/ACO_/BDE_/ADE_, ... and Mendix's others). IVK_ becomes ACT_; DS_ becomes DSS_ or
+  DSL_ depending on what the flow returns. A flow only scheduled events run gets SE_. Where the flow is used decides between ACT_ and SUB_: ACT_ when a button or
+  menu item runs it (ACT_ wins over SUB_), SUB_ when only other flows call it. The extension API cannot read the
+  Navigation, so a flow used only there (and by other flows) is suggested as SUB_; keep ACT_ for those.
+- **Pages** end with what they do: a suffix such as _Overview, _NewEdit or _View (any suffix is accepted).
+  **Snippets** start with SN_, **document templates** with DT_, **scheduled events** with SE_.
+- **Variables** in a flow start with their entity, optionally followed by List, then _Purpose (OrderList_Open), and
+  are never numbered (Order2). Loop iterators are not checked. Renaming a variable updates its uses in the flow's expressions and XPath. The setting
+  "Variables start with their entity" (`entityFirstVariables` in mxlint.json) turns the entity rule off; numbering is
+  still checked.
+- **Parameters** and **constants** (a URL ending with '/') are only reported: callers use parameters, and constants
+  are changed with the lead developer.
+- Documents in Marketplace modules are left alone.
+
 ## Usage
 
 - **Auto-fix** (on by default): Studio Pro has no save event for extensions, so the flow in the active editor is

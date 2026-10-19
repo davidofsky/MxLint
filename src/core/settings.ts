@@ -19,6 +19,8 @@ export interface Settings {
      * end event runs straight down as a whole (0: never).
      */
     shortBranchActions: number;
+    /** Object and list variables start with their entity (Logging_New, not NewLogging). */
+    entityFirstVariables: boolean;
 }
 
 /** Shortest auto-fix delay in seconds: 0 fixes as soon as Studio Pro reports a change. */
@@ -33,7 +35,8 @@ export const DEFAULT_SETTINGS: Settings = {
     variableLabelGap: 30,
     keepAnnotationsInLoops: true,
     fixHappyPath: true,
-    shortBranchActions: 3
+    shortBranchActions: 3,
+    entityFirstVariables: true
 };
 
 /** Arrow length for a flow leaving an object of the given type. */
@@ -65,7 +68,8 @@ export function parseSettings(text: string | null | undefined): Settings {
         shortBranchActions:
             typeof raw.shortBranchActions === "number" && Number.isInteger(raw.shortBranchActions) && raw.shortBranchActions >= 0
                 ? raw.shortBranchActions
-                : DEFAULT_SETTINGS.shortBranchActions
+                : DEFAULT_SETTINGS.shortBranchActions,
+        entityFirstVariables: typeof raw.entityFirstVariables === "boolean" ? raw.entityFirstVariables : DEFAULT_SETTINGS.entityFirstVariables
     };
 }
 
