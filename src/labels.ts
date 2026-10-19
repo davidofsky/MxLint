@@ -4,9 +4,10 @@ import { endEventLabelName, FlowDocument, MfObject, VariableLabel, variableName 
 /**
  * Works out the label Studio Pro shows under each activity: the variable name and its type, written the way Studio Pro
  * writes it ("Order", "List of Order", "Integer/Long", ...). When a type cannot be determined, the longest likely text
- * is used, so arrows come out slightly long rather than letting labels overlap.
+ * is used, so arrows come out slightly long rather than letting labels overlap; `guess: false` leaves it unknown
+ * instead (for naming, which needs the actual type).
  */
-export async function buildLabels(studioPro: StudioProApi, doc: FlowDocument): Promise<Map<string, VariableLabel>> {
+export async function buildLabels(studioPro: StudioProApi, doc: FlowDocument, { guess = true } = {}): Promise<Map<string, VariableLabel>> {
     const activities: Microflows.ActionActivity[] = [];
     const loops: Microflows.LoopedActivity[] = [];
     const variables = new Map<string, string | null | undefined>();
@@ -31,30 +32,40 @@ export async function buildLabels(studioPro: StudioProApi, doc: FlowDocument): P
             if (name) labels.set(obj.$ID, { name, type: returnType });
         }
     }
-    // Some types depend on other variables (a list operation on a list made earlier), so resolve in a few passes.
-    for (let pass = 0; pass < 3; pass++) {
+    // A loop over a list shows its iterator variable inside the loop, typed as one element of the list.
+    const resolveLoops = () => {
+        for (const loop of loops) {
+            if (loop.loopSource.$Type !== "Microflows$IterableList") continue;
+            const list = variables.get(loop.loopSource.listVariableName);
+            const type = list?.startsWith("List of ") ? list.slice("List of ".length) : undefined;
+            labels.set(loop.$ID, { name: loop.loopSource.variableName, type });
+            if (type !== undefined) variables.set(loop.loopSource.variableName, type);
+        }
+    };
+    // Some types depend on other variables (a list operation on a list made earlier, a retrieve from a loop's
+    // iterator), and the model need not list activities in flow order, so resolve in a few passes. Guesses come last,
+    // so they never stand in for a type a later pass would find.
+    for (let pass = 0; pass < 4; pass++) {
+        const lastPass = pass === 3;
+        if (lastPass && !guess) break;
+        resolveLoops();
         for (const activity of activities) {
             const name = variableName(activity);
             if (name === undefined || labels.get(activity.$ID)?.type !== undefined) continue;
-            const type = await activityType(studioPro, activity.action!, variables);
+            const type = await activityType(studioPro, activity.action!, variables, lastPass);
             labels.set(activity.$ID, { name, type });
             if (type !== undefined) variables.set(name, type);
         }
     }
-    // A loop over a list shows its iterator variable inside the loop, typed as one element of the list.
-    for (const loop of loops) {
-        if (loop.loopSource.$Type !== "Microflows$IterableList") continue;
-        const list = variables.get(loop.loopSource.listVariableName);
-        const type = list?.startsWith("List of ") ? list.slice("List of ".length) : undefined;
-        labels.set(loop.$ID, { name: loop.loopSource.variableName, type });
-    }
+    resolveLoops();
     return labels;
 }
 
 async function activityType(
     studioPro: StudioProApi,
     action: Microflows.MicroflowAction,
-    variables: Map<string, string | null | undefined>
+    variables: Map<string, string | null | undefined>,
+    guess: boolean
 ): Promise<string | null | undefined> {
     try {
         switch (action.$Type) {
@@ -65,7 +76,7 @@ async function activityType(
             case "Microflows$CreateVariableAction":
                 return typeText(action.variableType);
             case "Microflows$RetrieveAction":
-                return retrieveType(studioPro, action, variables);
+                return retrieveType(studioPro, action, variables, guess);
             case "Microflows$AggregateListAction":
                 if (action.aggregateFunction === "All" || action.aggregateFunction === "Any") return "Boolean";
                 if (action.aggregateFunction === "Reduce") return typeText(action.reduceReturnDataType);
@@ -104,7 +115,8 @@ async function activityType(
 async function retrieveType(
     studioPro: StudioProApi,
     action: Microflows.RetrieveAction,
-    variables: Map<string, string | null | undefined>
+    variables: Map<string, string | null | undefined>,
+    guess: boolean
 ): Promise<string | undefined> {
     const source = action.retrieveSource;
     if (source.$Type === "Microflows$DatabaseRetrieveSource") {
@@ -126,6 +138,7 @@ async function retrieveType(
     if (start === parent) return association.type === "Reference" ? child : `List of ${child}`;
     if (start === child) return `List of ${parent}`;
     // Start object unknown: assume the longest text.
+    if (!guess) return undefined;
     return `List of ${[parent, child].sort((a, b) => b.length - a.length)[0]}`;
 }
 
@@ -139,7 +152,7 @@ function listOperationType(action: Microflows.ListOperationAction, variables: Ma
 }
 
 /** Studio Pro's way of writing a type under an activity. */
-function typeText(type: DataTypes.DataType): string | null | undefined {
+export function typeText(type: DataTypes.DataType): string | null | undefined {
     switch (type.$Type) {
         case "DataTypes$ObjectType":
             return baseName(type.entity);

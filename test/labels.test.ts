@@ -100,6 +100,26 @@ test("retrieves over an association name entities, not their IDs, and follow the
     assert.deepEqual(labels.get(fromEmployee.$ID), { name: "EmployeeZone", type: "ProductionZone" }, "from the owner over a reference: one object");
 });
 
+test("an association retrieve resolves from a start object made later in the model, or by a loop", async () => {
+    const b = new FlowBuilder();
+    const association = { $Type: "Microflows$AssociationRetrieveSource", association: "Shop.AreaEmployee_ProductionZone" };
+    // Listed before the activity that creates its start object, as the model's order need not follow the flow.
+    const early = withAction(b, { $Type: "Microflows$RetrieveAction", outputVariableName: "Zone", retrieveSource: { ...association, startVariableName: "Employee" } });
+    withAction(b, { $Type: "Microflows$CreateObjectAction", outputVariableName: "Employee", entity: "Shop.AreaEmployee" });
+    withAction(b, { $Type: "Microflows$CreateListAction", outputVariableName: "EmployeeList", entity: "Shop.AreaEmployee" });
+    const loop = b.loop(0, 0, 200, 100);
+    Object.assign(loop.loopSource, { listVariableName: "EmployeeList", variableName: "IteratorEmployee" });
+    const inLoop = b.activity(0, 0, loop.objectCollection.objects);
+    (inLoop as unknown as { action: object }).action = { $ID: "y", $Type: "Microflows$RetrieveAction", outputVariableName: "IteratorZone", retrieveSource: { ...association, startVariableName: "IteratorEmployee" } };
+    const unknown = withAction(b, { $Type: "Microflows$RetrieveAction", outputVariableName: "Other", retrieveSource: { ...association, startVariableName: "Missing" } });
+
+    const labels = await buildLabels(studioPro, b.build());
+    assert.deepEqual(labels.get(early.$ID), { name: "Zone", type: "ProductionZone" });
+    assert.deepEqual(labels.get(inLoop.$ID), { name: "IteratorZone", type: "ProductionZone" });
+    assert.equal(labels.get(unknown.$ID)?.type, "List of ProductionZone", "unknown start: the longest text, for the layout");
+    assert.equal((await buildLabels(studioPro, b.build(), { guess: false })).get(unknown.$ID)?.type, undefined, "no guesses for naming");
+});
+
 test("end events that return a value get a label with the flow's return type", async () => {
     const b = new FlowBuilder();
     const variable = b.end(0, 0);
