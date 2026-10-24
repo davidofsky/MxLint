@@ -122,7 +122,7 @@ export function renderPane(root: HTMLElement, settings: Settings, handlers: Pane
     delay.step = "0.5";
     delay.onchange = () => {
         const value = Number(delay.value);
-        if (!(value > 0)) {
+        if (!(value >= 0)) {
             delay.value = String(current.autoFixDelay);
             return;
         }
@@ -216,7 +216,7 @@ function ruleItems(s: Settings): HTMLElement[] {
         ["Unhappy path", `Error handlers and false outcomes go straight down, further down when something is in the way, and up only when there is no room below at all. A branch you drew upward stays up. ${s.shortBranchActions > 0 ? `A false outcome or error handler with up to ${s.shortBranchActions} action${s.shortBranchActions === 1 ? "" : "s"} before its end event runs straight down as a whole, end event included. So does such a branch after an enumeration or object type outcome you drew straight below (or above) its decision; one drawn to the side continues to the side.` : ""}`],
         ["Your own layouts", "Enumeration and inheritance outcomes are yours to arrange: they keep their position relative to the decision, and their arrows are left alone."],
         ["Merges", "A merge goes where the lines into it are straightest and stay clear of other objects. A false outcome drops straight into its merge where possible, even if the decision moves right for it."],
-        ["Labels", `Variable names under activities, and return values under end events, get ${s.variableLabelGap}px of room below them. A name wider than its activity makes the arrows beside it longer, so neighbouring labels stay an arrow length apart.`],
+        ["Labels", `Variable names under activities, and return values under end events, get ${s.variableLabelGap}px of room below them. A name wider than its activity makes the arrow beside it longer only where needed to keep it 8px from the next label.`],
         ["No lines through objects", "Curved arrows follow the planned route around objects. A branch that would run its line under a loop or other object moves down until it is clear."],
         ["Loops", `Loops are sized tightly around their contents${s.keepAnnotationsInLoops ? " and the annotations in them" : ""}, with the contents beside or below the iterator, whichever makes the loop smaller.`],
         ["What stays put", "The start event, parameters and free annotations stay where they are. An annotation attached to an object moves along with it."],

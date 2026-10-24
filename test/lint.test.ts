@@ -72,8 +72,9 @@ test("settings fall back to defaults for missing or invalid values", () => {
     assert.deepEqual(parseSettings("not json"), DEFAULT_SETTINGS);
     assert.deepEqual(parseSettings('{"arrowLength": 70, "tolerance": -1, "autoFix": false}'), { arrowLength: 70, decisionArrowLength: 50, tolerance: 2, autoFix: false, autoFixDelay: 1.5, variableLabelGap: 30, keepAnnotationsInLoops: true, fixHappyPath: true, shortBranchActions: 3 });
     assert.equal(parseSettings('{"autoFixDelay": 4}').autoFixDelay, 4);
-    assert.equal(parseSettings('{"autoFixDelay": 0}').autoFixDelay, 1.5);
-    assert.equal(parseSettings('{"autoFixDelay": 0.2}').autoFixDelay, 0.5, "never quicker than half a second");
+    assert.equal(parseSettings('{"autoFixDelay": 0}').autoFixDelay, 0, "immediately");
+    assert.equal(parseSettings('{"autoFixDelay": 0.2}').autoFixDelay, 0.2);
+    assert.equal(parseSettings('{"autoFixDelay": -1}').autoFixDelay, 1.5);
 });
 
 test("reports flows that run through other objects", () => {

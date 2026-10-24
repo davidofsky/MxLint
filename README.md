@@ -10,14 +10,22 @@ Studio Pro 11.12+ web extension that lints and fixes the layout of microflows an
 | Unhappy flow (error handler, `false` outcome) | Straight down (bottom → top), or straight up when down is not possible, gap = arrow length |
 | Short branch (`false` outcome, error handler, or enumeration / object type outcome, then at most `shortBranchActions` actions and an end event) | The flows inside it continue straight down (or up) as well, end event included. After an enumeration or object type outcome only when its first object was drawn straight below or above the decision; drawn to the side, it continues to the side. A branch that finds no room within a few rows below goes below everything else before it goes up |
 | Enumeration / inheritance outcomes | Not checked; the fixer keeps their offset from the decision |
-| Flows into a merge | Direction and length not checked (rejoins and loop-backs) |
+| Flows into a merge | Direction and length not checked (rejoins and loop-backs). A flow back to a merge further left becomes a U-turn under (or over) what is in between |
+| Happy flow between two objects with branches | May be longer when that lets both branches stand on their first row next to each other (decisions in a row, or an activity's error handler next to the branch of the decision after it, whose branches are wider than the gap between them) |
 | Any flow except enumeration outcomes | May not run through another object (for curved lines, the curve as Studio Pro draws it) |
+
+Activities keep Studio Pro's default height of 60px: the fixer sets any other height back to 60, and the check reports
+it.
+
+Activities whose caption has underscores in it (a custom caption, or the name a microflow or nanoflow call shows) get
+the closest width, within 30px narrower or 60px wider, at which every line break in the caption falls before or after an
+underscore and the whole caption shows. When no such width exists, the width is left alone.
 
 Activities that show the name of the variable they create (retrieve, create, calls that use their return value, ...)
 get `variableLabelGap` extra space underneath: vertical arrows out of them start below the label. A name wider than its
-activity makes the arrows on either side longer by what sticks out, so neighbouring labels keep an arrow length apart.
+activity makes the arrow next to it longer only when needed to keep it 8px from the neighbouring label.
 Like Studio Pro, the label is two lines: the variable name and its type (e.g. "List of Order"); the wider one counts,
-measured in the editor's 11px Segoe UI, so the visible texts end up one arrow length apart. When a type cannot be worked out, the longest likely text is assumed. Other
+measured in the editor's 11px Segoe UI, so the visible texts end up 8px apart. When a type cannot be worked out, the longest likely text is assumed. Other
 objects only need to keep clear of a label, not a full arrow length.
 
 Settings live in `mxlint.json` in the app directory (commit it so the team shares them):
