@@ -100,9 +100,9 @@ export interface FlowUsage {
 }
 
 /**
- * The prefix that follows from where the flow is used: SE_ when only scheduled events run it; for flows named ACT_,
- * IVK_ or SUB_, ACT_ when a button or menu item runs it (ACT_ wins over SUB_) and SUB_ when only other flows call it.
- * A flow used for anything else is left alone.
+ * The prefix that follows from where the flow is used, in this order: SE_ when a scheduled event runs it (SE_ wins
+ * over ACT_ and SUB_); for flows named ACT_, IVK_ or SUB_, ACT_ when a button or menu item runs it (ACT_ wins over
+ * SUB_) and SUB_ when only other flows call it. A flow also used for anything else is left alone.
  */
 export function checkFlowUsage(name: string, usage: FlowUsage): NameIssue[] {
     const separator = name.indexOf("_");
@@ -110,8 +110,9 @@ export function checkFlowUsage(name: string, usage: FlowUsage): NameIssue[] {
     const known = FLOW_PREFIXES.includes(prefix) || prefix === "IVK" || prefix === "DS";
     const rest = known ? name.slice(separator + 1) : name;
     const issue = (message: string, suggestion: string): NameIssue[] => [{ target: "document", name, message, suggestion, renamable: false }];
-    const onlyScheduled = usage.scheduledEvent && !usage.uiAction && !usage.subflow && !usage.other;
-    if (onlyScheduled && prefix !== "SE" && prefix !== "SCE") return issue("Only a scheduled event runs this flow, so its prefix is SE_.", `SE_${rest}`);
+    if (usage.scheduledEvent && !usage.other && prefix !== "SE" && prefix !== "SCE") {
+        return issue("A scheduled event runs this flow, so its prefix is SE_ (SE_ wins over ACT_ and SUB_).", `SE_${rest}`);
+    }
     if ((prefix === "ACT" || prefix === "IVK") && usage.subflow && !usage.uiAction && !usage.other) {
         return issue("Only other flows call this flow, no button or menu item, so its prefix is SUB_. Keep ACT_ if the Navigation uses it (home page or navigation menu): MxLint cannot see the Navigation.", `SUB_${rest}`);
     }

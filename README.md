@@ -44,7 +44,7 @@ the extension API cannot rename a document the way Studio Pro does, updating eve
 
 - **Microflows and nanoflows:** `{Prefix}_{Entity}_{Purpose}` with a known prefix in capitals (ACT_, SUB_, DSS_, DSL_,
   FOC_, VAL_, OCH_, OEN_, OLE_, BCO_/ACO_/BDE_/ADE_, ... and Mendix's others). IVK_ becomes ACT_; DS_ becomes DSS_ or
-  DSL_ depending on what the flow returns. A flow only scheduled events run gets SE_. Where the flow is used decides between ACT_ and SUB_: ACT_ when a button or
+  DSL_ depending on what the flow returns. A flow a scheduled event runs gets SE_, which wins over ACT_ and SUB_. Where the flow is used decides between ACT_ and SUB_: ACT_ when a button or
   menu item runs it (ACT_ wins over SUB_), SUB_ when only other flows call it. The extension API cannot read the
   Navigation, so a flow used only there (and by other flows) is suggested as SUB_; keep ACT_ for those.
 - **Pages** end with what they do: a suffix such as _Overview, _NewEdit or _View (any suffix is accepted).

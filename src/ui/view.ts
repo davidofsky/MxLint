@@ -77,7 +77,16 @@ button:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--focus); }
 .how summary:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--focus); border-radius: 3px; }
 .rules { margin: 8px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 7px; color: var(--fg); }
 .rules strong { font-weight: 600; }
-.names { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--border); padding-top: 12px; }
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); }
+button.tab {
+    background: transparent; color: var(--muted); border: none; border-bottom: 2px solid transparent; border-radius: 0;
+    padding: 6px 10px; margin-bottom: -1px;
+}
+button.tab:hover { background: transparent; color: var(--fg); }
+button.tab[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); }
+.panel { display: flex; flex-direction: column; gap: 14px; }
+.panel[hidden] { display: none; }
+.names { display: flex; flex-direction: column; gap: 8px; }
 .names-title { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .busy { font-size: 11px; color: var(--muted); }
 .busy::before {
@@ -101,6 +110,10 @@ button.small { padding: 3px 10px; }
 .status.ok { color: var(--ok); }
 .status.error { color: var(--error); }
 `;
+
+type Tab = "formatting" | "names";
+/** The open tab, kept when the pane is rendered again (after a reset). */
+let activeTab: Tab = "formatting";
 
 export function renderPane(root: HTMLElement, settings: Settings, handlers: PaneHandlers): PaneView {
     let current = { ...settings };
@@ -225,7 +238,7 @@ export function renderPane(root: HTMLElement, settings: Settings, handlers: Pane
         namesList
     );
 
-    const layout = [
+    const formatting = div("panel",
         div("card",
             row("Fix automatically", "Fixes the open flow once you stop changing it.", toggle),
             row("Auto-fix delay", "Wait after your last change.", field(delay, "s")),
@@ -243,15 +256,37 @@ export function renderPane(root: HTMLElement, settings: Settings, handlers: Pane
         ),
         div("actions", fix, reset, status),
         details("How it works", rules)
-    ];
+    );
+    const naming = div("panel", names);
+
+    const tabs = div("tabs");
+    tabs.setAttribute("role", "tablist");
+    const tabButtons = ([["formatting", "Formatting", formatting], ["names", "Names", naming]] as const).map(([tab, label, panel]) => {
+        const button = el("button", "tab", label);
+        button.setAttribute("role", "tab");
+        panel.setAttribute("role", "tabpanel");
+        button.onclick = () => select(tab);
+        return { tab, button, panel };
+    });
+    const select = (tab: Tab) => {
+        activeTab = tab;
+        for (const t of tabButtons) {
+            t.button.setAttribute("aria-selected", String(t.tab === tab));
+            t.panel.hidden = t.tab !== tab;
+        }
+    };
+    tabs.append(...tabButtons.map(t => t.button));
+    select(activeTab);
+
     root.replaceChildren(
         div("pane",
             div("",
                 div("header", el("span", "title", "MxLint"), badge),
                 el("div", "subtitle", "Keeps microflow and nanoflow layouts tidy, and names following the conventions.")
             ),
-            ...layout,
-            names
+            tabs,
+            formatting,
+            naming
         )
     );
 
