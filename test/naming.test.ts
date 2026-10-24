@@ -111,5 +111,8 @@ test("where a flow is used decides between ACT_ and SUB_", () => {
     assert.deepEqual(suggest("SUB_ClearLabels", used(false, false, false, true)), ["SE_ClearLabels"], "only a scheduled event runs it");
     assert.deepEqual(suggest("ClearLabels", used(false, false, false, true)), ["SE_ClearLabels"]);
     assert.deepEqual(suggest("SE_ClearLabels", used(false, false, false, true)), []);
-    assert.deepEqual(suggest("SUB_ClearLabels", used(false, true, false, true)), [], "also called from a flow: stays SUB_");
+    assert.deepEqual(suggest("SUB_ClearLabels", used(false, true, false, true)), ["SE_ClearLabels"], "also called from a flow: SE_ wins");
+    assert.deepEqual(suggest("ACT_ClearLabels", used(true, false, false, true)), ["SE_ClearLabels"], "also run by a button: SE_ wins over ACT_");
+    assert.deepEqual(suggest("SE_ClearLabels", used(true, true, false, true)), [], "already SE_");
+    assert.deepEqual(suggest("SUB_ClearLabels", used(false, false, true, true)), [], "also used otherwise: left alone");
 });
