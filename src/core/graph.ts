@@ -13,6 +13,20 @@ export const LEFT = 3;
 
 /** Container id of the top-level canvas. Objects inside a loop use the loop's $ID as container. */
 export const ROOT = "";
+/** Height Studio Pro gives a new activity; MxLint keeps every activity at it. */
+export const ACTIVITY_HEIGHT = 60;
+/** Gap between unconnected objects side by side, where no arrow runs between them. */
+export const SIDE_MARGIN = 2;
+/** How close other objects may come to a variable name label, and labels of neighbours to each other. */
+export const LABEL_MARGIN = 8;
+
+/**
+ * The gap between the boxes of two objects next to each other on a row: the arrow length, or more when their variable
+ * name labels stick out so far that they would come within `LABEL_MARGIN` of each other.
+ */
+export function rowGap(left: MfObject, right: MfObject, arrowLength: number): number {
+    return Math.max(arrowLength, labelOverflow(left) + labelOverflow(right) + LABEL_MARGIN);
+}
 
 /**
  * - happy:   regular forward flow, must go right
@@ -262,6 +276,11 @@ let measureText = (text: string) => text.length * 7;
 
 export function useTextMeasurer(measure: (text: string) => number) {
     measureText = measure;
+}
+
+/** Width of text in Studio Pro's canvas font (11px Segoe UI). */
+export function textWidth(text: string): number {
+    return measureText(text);
 }
 
 /**

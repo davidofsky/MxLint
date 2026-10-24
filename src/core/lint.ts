@@ -1,6 +1,6 @@
 import {
-    BOTTOM, bezierPoints, buildGraph, classify, FlowDocument, Graph, isCustomCase, isFlowObject, isUnhappy, labelHeight, labelOverflow, LEFT,
-    MfObject, rectAt, RIGHT, routeCrosses, SequenceFlow, TOP
+    ACTIVITY_HEIGHT, BOTTOM, bezierPoints, buildGraph, classify, FlowDocument, Graph, isCustomCase, isFlowObject, isUnhappy, labelHeight, labelRect, LEFT,
+    MfObject, Rect, rectAt, RIGHT, routeCrosses, rowGap, SequenceFlow, SIDE_MARGIN, TOP
 } from "./graph";
 import { arrowLengthFrom, Settings } from "./settings";
 
@@ -26,6 +26,12 @@ export function lintFlowDocument(doc: FlowDocument, settings: Settings): Violati
         }
         for (const message of messages) violations.push({ elementId: flow.$ID, message: `${describe(flow)} ${message}` });
     }
+    for (const { obj } of graph.nodes.values()) {
+        if (obj.$Type === "Microflows$ActionActivity" && obj.size.height !== ACTIVITY_HEIGHT) {
+            const what = describeObject(obj);
+            violations.push({ elementId: obj.$ID, message: `${what[0].toUpperCase()}${what.slice(1)} is ${obj.size.height}px high, expected ${ACTIVITY_HEIGHT}px.` });
+        }
+    }
     return violations;
 }
 
@@ -45,9 +51,11 @@ function checkDirectionAndLength(flow: SequenceFlow, graph: Graph, origin: MfObj
         if (Math.abs(dy) > settings.tolerance) return [`is not horizontal (off by ${round(dy)}px).`];
         const gap = d.left - o.right;
         // Longer is fine when the destination is lined up above (or below) the merge its unhappy flow goes into.
-        // Variable names wider than their activity make the arrow longer by what sticks out on either side.
-        const expected = arrowLengthFrom(origin, settings) + labelOverflow(origin) + labelOverflow(destination);
+        // Variable names wider than their activity make the arrow longer when they would otherwise come too close.
+        const expected = rowGap(origin, destination, arrowLengthFrom(origin, settings));
         if (gap > expected && dropsStraightIntoMerge(destination, graph, settings)) return [];
+        // Longer is also fine when it makes room for the destination's branch next to the branch before it.
+        if (gap > expected && makesRoomForBranch(destination, gap - expected - settings.tolerance, graph)) return [];
         return checkLength(gap, settings, expected);
     }
 
@@ -71,6 +79,29 @@ function dropsStraightIntoMerge(obj: MfObject, graph: Graph, settings: Settings)
             (flow.originConnectionIndex === BOTTOM || flow.originConnectionIndex === TOP) &&
             Math.abs(merge.relativeMiddlePoint.x - obj.relativeMiddlePoint.x) <= settings.tolerance
         );
+    });
+}
+
+/**
+ * Whether the branch straight below (or above) an object would run into something beside it if the object moved
+ * `distance` to the left: then a longer arrow into the object is what keeps that branch on its row.
+ */
+function makesRoomForBranch(obj: MfObject, distance: number, graph: Graph): boolean {
+    const container = graph.nodes.get(obj.$ID)?.container;
+    return (graph.outgoing.get(obj.$ID) ?? []).some(flow => {
+        if (!isUnhappy(flow)) return false;
+        const first = graph.nodes.get(flow.destination)?.obj;
+        if (!first || first.$Type === "Microflows$ExclusiveMerge") return false;
+        const at = { x: first.relativeMiddlePoint.x - distance, y: first.relativeMiddlePoint.y };
+        const moved = [rectAt(first, at), labelRect(first, at)].filter((r): r is Rect => r !== undefined);
+        for (const node of graph.nodes.values()) {
+            if (node.container !== container || node.obj === first || node.obj === obj || !isFlowObject(node.obj)) continue;
+            const others = [rectAt(node.obj, node.obj.relativeMiddlePoint), labelRect(node.obj, node.obj.relativeMiddlePoint)];
+            for (const other of others) {
+                if (other && moved.some(r => r.top < other.bottom && other.top < r.bottom && r.left < other.right + SIDE_MARGIN && other.left < r.right)) return true;
+            }
+        }
+        return false;
     });
 }
 

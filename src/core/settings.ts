@@ -21,8 +21,8 @@ export interface Settings {
     shortBranchActions: number;
 }
 
-/** Shortest auto-fix delay in seconds; anything quicker would fix while you are still placing objects. */
-export const MIN_AUTO_FIX_DELAY = 0.5;
+/** Shortest auto-fix delay in seconds: 0 fixes as soon as Studio Pro reports a change. */
+export const MIN_AUTO_FIX_DELAY = 0;
 
 export const DEFAULT_SETTINGS: Settings = {
     arrowLength: 20,
@@ -58,7 +58,7 @@ export function parseSettings(text: string | null | undefined): Settings {
         decisionArrowLength: positiveNumber(raw.decisionArrowLength, DEFAULT_SETTINGS.decisionArrowLength),
         tolerance: nonNegativeNumber(raw.tolerance, DEFAULT_SETTINGS.tolerance),
         autoFix: typeof raw.autoFix === "boolean" ? raw.autoFix : DEFAULT_SETTINGS.autoFix,
-        autoFixDelay: Math.max(MIN_AUTO_FIX_DELAY, positiveNumber(raw.autoFixDelay, DEFAULT_SETTINGS.autoFixDelay)),
+        autoFixDelay: Math.max(MIN_AUTO_FIX_DELAY, nonNegativeNumber(raw.autoFixDelay, DEFAULT_SETTINGS.autoFixDelay)),
         variableLabelGap: nonNegativeNumber(raw.variableLabelGap, DEFAULT_SETTINGS.variableLabelGap),
         keepAnnotationsInLoops: typeof raw.keepAnnotationsInLoops === "boolean" ? raw.keepAnnotationsInLoops : DEFAULT_SETTINGS.keepAnnotationsInLoops,
         fixHappyPath: typeof raw.fixHappyPath === "boolean" ? raw.fixHappyPath : DEFAULT_SETTINGS.fixHappyPath,

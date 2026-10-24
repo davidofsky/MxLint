@@ -344,16 +344,19 @@ test("branches below an activity's variable name leave room for the label", () =
     assert.equal(gapBelow(retrieve, retrieveError), 70, "retrieve: one arrow length below its 20px label");
 });
 
-test("long variable names lengthen the arrows on either side by what sticks out", () => {
+test("long variable names lengthen an arrow only as far as needed to keep them apart", () => {
     const b = new FlowBuilder();
     const start = b.start(0, 0);
     const retrieve = b.retrieve(200, 0);
     (retrieve.action as unknown as { outputVariableName: string }).outputVariableName = "NewDH_PurchaseOrderPackage"; // 26 chars ~ 182px > 120
-    const next = b.retrieve(400, 0); // "Device" fits inside its box
-    const end = b.end(600, 0);
+    const next = b.retrieve(400, 0);
+    (next.action as unknown as { outputVariableName: string }).outputVariableName = "OldDH_PurchaseOrderPackage";
+    const short = b.retrieve(600, 0); // "Device" fits inside its box
+    const end = b.end(800, 0);
     b.flow(start, retrieve);
     b.flow(retrieve, next);
-    b.flow(next, end);
+    b.flow(next, short);
+    b.flow(short, end);
     const mf = b.build();
 
     fixLayout(mf, settings);
@@ -362,9 +365,10 @@ test("long variable names lengthen the arrows on either side by what sticks out"
     const overflow = (26 * 7 - 120) / 2; // 31px on each side, with the default text estimate
     const gap = (a: { relativeMiddlePoint: { x: number } }, aw: number, z: { relativeMiddlePoint: { x: number } }, zw: number) =>
         z.relativeMiddlePoint.x - zw / 2 - (a.relativeMiddlePoint.x + aw / 2);
-    assert.equal(gap(start, 20, retrieve, 120), 50 + overflow, "arrow into it");
-    assert.equal(gap(retrieve, 120, next, 120), 50 + overflow, "arrow out of it");
-    assert.equal(gap(next, 120, end, 20), 50, "short name: plain arrow");
+    assert.equal(gap(start, 20, retrieve, 120), 50, "no label to keep clear of: plain arrow");
+    assert.equal(gap(retrieve, 120, next, 120), 2 * overflow + 8, "two long names: 8px between them");
+    assert.equal(gap(next, 120, short, 120), 50, "one long name, sticking out less than the arrow: plain arrow");
+    assert.equal(gap(short, 120, end, 20), 50);
 });
 
 test("annotations attached to an object move along with it", () => {
@@ -403,7 +407,7 @@ test("an end event's return value label keeps clear of the label before it", () 
     // Estimated label widths: 26 * 7 = 182 under the activity, 27 * 7 = 189 under the end event.
     const createLabelRight = create.relativeMiddlePoint.x + 182 / 2;
     const endLabelLeft = end.relativeMiddlePoint.x - 189 / 2;
-    assert.ok(Math.abs(endLabelLeft - createLabelRight - 50) <= 1, "labels one arrow length apart (positions are rounded)");
+    assert.ok(Math.abs(endLabelLeft - createLabelRight - 8) <= 1, "labels just clear of each other (positions are rounded)");
 });
 
 test("a loop drawn far too large shrinks to fit its contents", () => {
@@ -922,4 +926,109 @@ test("labels next to each other may also stand a few pixels apart", () => {
 
     assert.equal(log1.relativeMiddlePoint.y, log2.relativeMiddlePoint.y, "side by side on one row");
     assert.equal(end1.relativeMiddlePoint.y, end2.relativeMiddlePoint.y);
+});
+
+test("decisions in a row move apart so each branch fits next to the one before it", () => {
+    const narrow = { ...settings, arrowLength: 20 };
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    let previous: { $ID: string } = start;
+    const branchStarts: { relativeMiddlePoint: { y: number } }[] = [];
+    for (let i = 0; i < 3; i++) {
+        const split = b.decision(200 + 300 * i, 0);
+        const change = b.activity(200 + 300 * i, 150);
+        const show = b.activity(350 + 300 * i, 150);
+        const merge = b.merge(350 + 300 * i, 0);
+        b.flow(previous, split);
+        b.flow(split, merge, { caseValue: "true" });
+        b.flow(split, change, { caseValue: "false", origin: 2, destination: 0 });
+        b.flow(change, show);
+        b.flow(show, merge, { origin: 0, destination: 2 });
+        branchStarts.push(change);
+        previous = merge;
+    }
+    const end = b.end(1200, 0);
+    b.flow(previous, end);
+    const mf = b.build();
+
+    fixLayout(mf, narrow);
+
+    assertNoOverlaps(mf);
+    assert.deepEqual(new Set(branchStarts.map(c => c.relativeMiddlePoint.y)).size, 1, "every branch on the same row");
+    assert.deepEqual(lintFlowDocument(mf, narrow), []);
+});
+
+test("a flow back to an earlier merge goes around the objects in between, not through them", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const merge = b.merge(100, 0);
+    const act = b.activity(250, 0);
+    const split = b.decision(450, 0);
+    const next = b.activity(650, 0);
+    const end = b.end(850, 0);
+    const retry = b.activity(450, 150);
+    b.flow(start, merge);
+    b.flow(merge, act);
+    b.flow(act, split);
+    b.flow(split, next, { caseValue: "true" });
+    b.flow(next, end);
+    b.flow(split, retry, { caseValue: "false", origin: 2, destination: 0 });
+    const back = b.flow(retry, merge, { origin: 3, destination: 1, bezier: true }); // drawn straight across
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    assert.deepEqual([back.originConnectionIndex, back.destinationConnectionIndex], [2, 2], "a U-turn underneath");
+    assert.deepEqual(lintFlowDocument(mf, settings), []);
+});
+
+test("an activity's error branch fits next to the branch of the decision after it, with a longer arrow between them", () => {
+    const narrow = { ...settings, arrowLength: 20 };
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const upload = b.activity(200, 0);
+    upload.size.width = 110;
+    const split = b.decision(330, 0);
+    split.size.width = 90;
+    const next = b.activity(500, 0);
+    const end = b.end(700, 0);
+    const errorLog = b.activity(200, 200);
+    const errorEnd = b.end(200, 300);
+    const falseLog = b.activity(330, 150);
+    const falseEnd = b.end(330, 250);
+    for (const log of [errorLog, falseLog]) log.size.width = 160; // 40px wider than usual: the decision must move 40px
+    b.flow(start, upload);
+    b.flow(upload, split);
+    b.flow(split, next, { caseValue: "true" });
+    b.flow(next, end);
+    b.flow(upload, errorLog, { errorHandler: true, origin: 2, destination: 0 });
+    b.flow(errorLog, errorEnd, { origin: 2, destination: 0 });
+    b.flow(split, falseLog, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(falseLog, falseEnd, { origin: 2, destination: 0 });
+    const mf = b.build();
+
+    fixLayout(mf, narrow);
+
+    assertNoOverlaps(mf);
+    assert.equal(errorLog.relativeMiddlePoint.y - upload.relativeMiddlePoint.y, 30 + 20 + 30, "the error branch on its first row, not pushed down");
+    assert.ok(falseLog.relativeMiddlePoint.x - 80 >= errorLog.relativeMiddlePoint.x + 80, "next to the decision's branch");
+    assert.deepEqual(lintFlowDocument(mf, narrow), []);
+});
+
+test("activities get their default height back, and the lint reports any other height", () => {
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const tall = b.activity(200, 0);
+    tall.size.height = 90;
+    const end = b.end(400, 0);
+    b.flow(start, tall);
+    b.flow(tall, end);
+    const mf = b.build();
+    const heights = () => lintFlowDocument(mf, settings).filter(v => v.message.includes("high")).map(v => v.message);
+    assert.deepEqual(heights(), ["Activity is 90px high, expected 60px."]);
+
+    fixLayout(mf, settings);
+
+    assert.equal(tall.size.height, 60);
+    assert.deepEqual(heights(), []);
 });
