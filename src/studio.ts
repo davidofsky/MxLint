@@ -59,23 +59,34 @@ export type FixResult = "fixed" | "unchanged" | "failed";
  * Fixes the layout of a flow and saves it, only when something actually changed. Failures are logged, and shown
  * as well unless `silent` (auto-fix).
  */
-export async function fixFlow(studioPro: StudioProApi, id: string, type: FlowType, silent = false): Promise<FixResult> {
-    const doc = await loadFlow(studioPro, id, type);
-    if (!doc) return "failed";
-    const settings = await loadSettings(studioPro);
+export async function fixFlow(studioPro: StudioProApi, id: string, type: FlowType, silent = false, known?: Settings): Promise<FixResult> {
+    return (await fixFlowWithGeometry(studioPro, id, type, silent, known)).result;
+}
+
+/** fixFlow, also telling what the flow looked like before and after (see `geometry`), for auto-fix to compare. */
+export async function fixFlowWithGeometry(
+    studioPro: StudioProApi,
+    id: string,
+    type: FlowType,
+    silent = false,
+    known?: Settings
+): Promise<{ result: FixResult; before?: string; after?: string }> {
+    const [doc, settings] = await Promise.all([loadFlow(studioPro, id, type), known ?? loadSettings(studioPro)]);
+    if (!doc) return { result: "failed" };
     measureLabelsWithCanvas();
     try {
         const labels = await buildLabels(studioPro, doc);
         useLabels(obj => labels.get(obj.$ID));
         const before = geometry(doc);
         fixLayout(doc, settings);
-        if (geometry(doc) === before) return "unchanged";
+        const after = geometry(doc);
+        if (after === before) return { result: "unchanged", before, after };
         await modelApi(studioPro, type).save(doc);
-        return "fixed";
+        return { result: "fixed", before, after };
     } catch (error) {
         console.error(`MxLint could not fix the layout of ${doc.name}.`, error);
         if (!silent) await studioPro.ui.messageBoxes.show("error", `MxLint could not fix the layout of ${doc.name}.`, String(error));
-        return "failed";
+        return { result: "failed" };
     }
 }
 

@@ -1,6 +1,6 @@
 import {
     ACTIVITY_HEIGHT, BOTTOM, bezierPoints, buildGraph, classify, FlowDocument, Graph, isCustomCase, isFlowObject, isUnhappy, labelHeight, labelRect, LEFT,
-    MfObject, Rect, rectAt, RIGHT, routeCrosses, rowGap, SequenceFlow, SIDE_MARGIN, TOP
+    LABEL_MARGIN, MfObject, Rect, rectAt, RIGHT, routeCrosses, rowGap, SequenceFlow, SIDE_MARGIN, TOP
 } from "./graph";
 import { arrowLengthFrom, Settings } from "./settings";
 
@@ -55,7 +55,9 @@ function checkDirectionAndLength(flow: SequenceFlow, graph: Graph, origin: MfObj
         const expected = rowGap(origin, destination, arrowLengthFrom(origin, settings));
         if (gap > expected && dropsStraightIntoMerge(destination, graph, settings)) return [];
         // Longer is also fine when it makes room for the destination's branch next to the branch before it.
-        if (gap > expected && makesRoomForBranch(destination, gap - expected - settings.tolerance, graph)) return [];
+        // Would the branch below be too close with the arrow at its normal length?
+        const extra = gap - expected;
+        if (gap > expected && (makesRoomForBranch(destination, extra, graph, settings.arrowLength) || makesRoomForBranch(origin, extra, graph, settings.arrowLength, 1))) return [];
         return checkLength(gap, settings, expected);
     }
 
@@ -83,26 +85,39 @@ function dropsStraightIntoMerge(obj: MfObject, graph: Graph, settings: Settings)
 }
 
 /**
- * Whether the branch straight below (or above) an object would run into something beside it if the object moved
- * `distance` to the left: then a longer arrow into the object is what keeps that branch on its row.
+ * Whether the branch straight below (or above) an object would come too close to something if the object moved
+ * `distance` towards it (`direction` -1: to the left, 1: to the right): then a longer arrow is what keeps that branch on
+ * its row. Too close: boxes beside each other within SIDE_MARGIN; a label within SIDE_MARGIN beside, or LABEL_MARGIN
+ * above or below, something (a long variable name makes arrows longer, it never pushes a branch down).
  */
-function makesRoomForBranch(obj: MfObject, distance: number, graph: Graph): boolean {
+function makesRoomForBranch(obj: MfObject, distance: number, graph: Graph, arrowLength: number, direction = -1): boolean {
     const container = graph.nodes.get(obj.$ID)?.container;
     return (graph.outgoing.get(obj.$ID) ?? []).some(flow => {
         if (!isUnhappy(flow)) return false;
         const first = graph.nodes.get(flow.destination)?.obj;
         if (!first || first.$Type === "Microflows$ExclusiveMerge") return false;
-        const at = { x: first.relativeMiddlePoint.x - distance, y: first.relativeMiddlePoint.y };
-        const moved = [rectAt(first, at), labelRect(first, at)].filter((r): r is Rect => r !== undefined);
+        const at = { x: first.relativeMiddlePoint.x + direction * distance, y: first.relativeMiddlePoint.y };
+        const box = rectAt(first, at);
+        const label = labelRect(first, at);
         for (const node of graph.nodes.values()) {
             if (node.container !== container || node.obj === first || node.obj === obj || !isFlowObject(node.obj)) continue;
-            const others = [rectAt(node.obj, node.obj.relativeMiddlePoint), labelRect(node.obj, node.obj.relativeMiddlePoint)];
-            for (const other of others) {
-                if (other && moved.some(r => r.top < other.bottom && other.top < r.bottom && r.left < other.right + SIDE_MARGIN && other.left < r.right)) return true;
-            }
+            const otherBox = rectAt(node.obj, node.obj.relativeMiddlePoint);
+            const otherLabel = labelRect(node.obj, node.obj.relativeMiddlePoint);
+            // Connected boxes beside each other keep an arrow length between them.
+            const connected = graph.flows.some(f => (f.origin === first.$ID && f.destination === node.obj.$ID) || (f.origin === node.obj.$ID && f.destination === first.$ID));
+            if (tooClose(box, otherBox, false, connected ? arrowLength : SIDE_MARGIN) || (otherLabel && tooClose(box, otherLabel, true))) return true;
+            if (label && (tooClose(label, otherBox, true) || (otherLabel && tooClose(label, otherLabel, true)))) return true;
         }
         return false;
     });
+}
+
+function tooClose(a: Rect, b: Rect, label: boolean, beside = SIDE_MARGIN): boolean {
+    const sideBySide = a.top < b.bottom && b.top < a.bottom;
+    if (!sideBySide && !label) return false;
+    const gapX = Math.max(0, b.left - a.right, a.left - b.right);
+    const gapY = Math.max(0, b.top - a.bottom, a.top - b.bottom);
+    return Math.hypot(gapX, gapY) < (sideBySide ? beside : LABEL_MARGIN);
 }
 
 function checkLength(gap: number, settings: Settings, expected = settings.arrowLength): string[] {
