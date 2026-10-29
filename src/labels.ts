@@ -7,7 +7,8 @@ import { endEventLabelName, FlowDocument, MfObject, VariableLabel, variableName 
  * is used, so arrows come out slightly long rather than letting labels overlap; `guess: false` leaves it unknown
  * instead (for naming, which needs the actual type).
  */
-export async function buildLabels(studioPro: StudioProApi, doc: FlowDocument, { guess = true } = {}): Promise<Map<string, VariableLabel>> {
+export async function buildLabels(api: StudioProApi, doc: FlowDocument, { guess = true } = {}): Promise<Map<string, VariableLabel>> {
+    const studioPro = remembering(api);
     const activities: Microflows.ActionActivity[] = [];
     const loops: Microflows.LoopedActivity[] = [];
     const variables = new Map<string, string | null | undefined>();
@@ -45,20 +46,51 @@ export async function buildLabels(studioPro: StudioProApi, doc: FlowDocument, { 
     // Some types depend on other variables (a list operation on a list made earlier, a retrieve from a loop's
     // iterator), and the model need not list activities in flow order, so resolve in a few passes. Guesses come last,
     // so they never stand in for a type a later pass would find.
-    for (let pass = 0; pass < 4; pass++) {
-        const lastPass = pass === 3;
+    // Each pass looks up its activities' types at once (calls to Studio Pro), so a type that depends on another one
+    // made in the same pass is found in the next.
+    const passes = 6;
+    for (let pass = 0; pass < passes; pass++) {
+        const lastPass = pass === passes - 1;
         if (lastPass && !guess) break;
         resolveLoops();
-        for (const activity of activities) {
-            const name = variableName(activity);
-            if (name === undefined || labels.get(activity.$ID)?.type !== undefined) continue;
-            const type = await activityType(studioPro, activity.action!, variables, lastPass);
-            labels.set(activity.$ID, { name, type });
-            if (type !== undefined) variables.set(name, type);
-        }
+        const open = activities.filter(a => variableName(a) !== undefined && labels.get(a.$ID)?.type === undefined);
+        if (open.length === 0 && !lastPass) continue;
+        const types = await Promise.all(open.map(a => activityType(studioPro, a.action!, variables, lastPass)));
+        open.forEach((activity, i) => {
+            const name = variableName(activity)!;
+            labels.set(activity.$ID, { name, type: types[i] });
+            if (types[i] !== undefined) variables.set(name, types[i]);
+        });
     }
     resolveLoops();
     return labels;
+}
+
+/**
+ * The model lookups labels need, each done once per call of buildLabels: the same called microflow or domain model is
+ * often needed for several activities, and in every pass.
+ */
+function remembering(studioPro: StudioProApi): StudioProApi {
+    const done = new Map<string, Promise<unknown>>();
+    const once = <T>(key: string, load: () => Promise<T>): Promise<T> => {
+        if (!done.has(key)) done.set(key, load());
+        return done.get(key) as Promise<T>;
+    };
+    const model = studioPro.app.model;
+    const resolver = (prefix: string, api: { resolve: (type: never, name: string) => Promise<unknown> }) => ({
+        resolve: (type: string, name: string) => once(`${prefix}:${name}`, () => api.resolve(type as never, name))
+    });
+    return {
+        app: {
+            model: {
+                microflows: resolver("microflow", model.microflows),
+                nanoflows: resolver("nanoflow", model.nanoflows),
+                javaActions: resolver("javaAction", model.javaActions),
+                javaScriptActions: resolver("javaScriptAction", model.javaScriptActions),
+                domainModels: { getDomainModel: (module: string) => once(`domainModel:${module}`, () => model.domainModels.getDomainModel(module)) }
+            }
+        }
+    } as unknown as StudioProApi;
 }
 
 async function activityType(

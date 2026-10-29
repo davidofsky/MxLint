@@ -242,7 +242,7 @@ function uTurnDepth(a: Point, b: Point, side: number, obstacles: Rect[], arrowLe
  * Control points for a U-turn curve that clears every obstacle by half an arrow length: starting below the deepest
  * object between the ends, it dips further until the curve itself (whose sides slant) is clear, within a limit.
  */
-function uTurnCurve(a: Point, b: Point, side: number, obstacles: Rect[], arrowLength: number): { p1: Point; p2: Point; clear: boolean } {
+function uTurnCurve(a: Point, b: Point, side: number, obstacles: Rect[], arrowLength: number): { p1: Point; p2: Point; clear: boolean; depth: number } {
     const margin = arrowLength / 2;
     const inflated = obstacles.map(r => ({ left: r.left - margin, right: r.right + margin, top: r.top - margin, bottom: r.bottom + margin }));
     const first = uTurnDepth(a, b, side, obstacles, arrowLength);
@@ -251,18 +251,23 @@ function uTurnCurve(a: Point, b: Point, side: number, obstacles: Rect[], arrowLe
         const corners = routeBetween(a, side, b, side, (depth * 4) / 3);
         return { p1: corners[1], p2: corners[corners.length - 2] };
     };
-    // Deep enough for a curve under a tall loop: up to 16 steps of one arrow length.
+    const clear = (depth: number) => !inflated.some(r => routeCrosses(cubicPoints(a, controlsAt(depth).p1, controlsAt(depth).p2, b), r));
+    // First between the ends and what lies beyond them (e.g. between two rows), where that is clear.
+    for (let depth = arrowLength; depth < first; depth += arrowLength / 2) {
+        if (clear(depth)) return { ...controlsAt(depth), clear: true, depth };
+    }
+    // Then past everything in between, deep enough for a curve under a tall loop: up to 16 steps of one arrow length.
     for (let attempt = 0, depth = first; attempt < 16; attempt++, depth += arrowLength) {
-        const controls = controlsAt(depth);
-        if (!inflated.some(r => routeCrosses(cubicPoints(a, controls.p1, controls.p2, b), r))) return { ...controls, clear: true };
+        if (clear(depth)) return { ...controlsAt(depth), clear: true, depth };
     }
     // Nothing clears it (something sits right where the line has to go): keep a sensible depth.
-    return { ...controlsAt(first), clear: false };
+    return { ...controlsAt(first), clear: false, depth: first };
 }
 
 /**
  * A U-turn between two objects on the side it was planned on, or around the opposite side (e.g. over the top instead of
- * underneath) when something blocks the planned side and the other side is clear.
+ * underneath) when that side is clear and the planned one is blocked, or would have to go much further out (under a
+ * stack of branch rows rather than one row).
  */
 function bestUTurn(from: MfObject, fromAt: Point, to: MfObject, toAt: Point, side: number, obstacles: Rect[], arrowLength: number) {
     const attempt = (s: number) => {
@@ -271,8 +276,10 @@ function bestUTurn(from: MfObject, fromAt: Point, to: MfObject, toAt: Point, sid
         return { side: s, a, b, ...uTurnCurve(a, b, s, obstacles, arrowLength) };
     };
     const planned = attempt(side);
-    if (planned.clear) return planned;
     const other = attempt((side + 2) % 4);
+    // Underneath may go about one branch row (an activity with its arrows) deeper than over the top.
+    const extra = ACTIVITY_HEIGHT + 3 * arrowLength;
+    if (planned.clear && (!other.clear || planned.depth <= other.depth + extra)) return planned;
     return other.clear ? other : planned;
 }
 
@@ -313,6 +320,10 @@ function keepsDecisionOutcome(flow: SequenceFlow, settings: Settings): boolean {
 function tooClose(label: Rect, other: Rect): boolean {
     const sideBySide = label.top < other.bottom && other.top < label.bottom;
     return distance(label, other) < (sideBySide ? SIDE_MARGIN : LABEL_MARGIN);
+}
+
+function middle(r: Rect): number {
+    return (r.left + r.right) / 2;
 }
 
 /** Shortest distance between two rectangles (0 when they touch or overlap). */
@@ -379,18 +390,111 @@ class Placer {
         }
         this.replaceConnectingMerges();
         this.lowerBranchesUnderObstacles();
+        this.lowerBlocksAcrossLines();
     }
 
     /**
-     * A branch that rejoins a merge from below runs along its row and then up into the merge. When that line would pass
-     * closer than an arrow length under another object (a loop, typically), the branch row moves down until it is clear.
+     * Fallback for lines that still run through an object: the branch the line comes from (from where an unhappy flow
+     * starts it, with everything only it leads to) moves down as a whole, a row at a time, as long as that leaves fewer
+     * lines running through objects and nothing overlaps. A branch is placed before the merges its lines go to, so it
+     * can end up where such a line has no way through.
+     */
+    private lowerBlocksAcrossLines() {
+        const flows = this.graph.flows.filter(f => this.placed.has(f.origin) && this.placed.has(f.destination));
+        const crossing = () => flows.filter(f => this.flowCrosses(f));
+        for (let round = 0; round < 10; round++) {
+            const lines = crossing();
+            if (lines.length === 0) return;
+            let improved = false;
+            // The branch the line comes from, or else a branch it runs through, moves down.
+            const starts = new Set<string>();
+            for (const line of lines) {
+                for (const id of [line.origin, ...this.crossedBy(line)]) {
+                    const start = this.branchStart(id);
+                    if (start) starts.add(start);
+                }
+            }
+            for (const start of starts) {
+                const block = this.blockFrom(start);
+                const before = new Map(this.placed);
+                for (let row = 1; row <= MAX_EXTRA_ROWS && !improved; row++) {
+                    const dy = row * this.arrowLength;
+                    const moved = new Map(before);
+                    for (const n of block) moved.set(n, { x: before.get(n)!.x, y: before.get(n)!.y + dy });
+                    this.placed = new Map([...moved].filter(([n]) => !block.has(n)));
+                    const blocked = [...block].some(n => this.collides(n, moved.get(n)!));
+                    this.placed = moved;
+                    if (!blocked && crossing().length < lines.length) improved = true;
+                    else this.placed = before;
+                }
+                if (improved) break;
+            }
+            if (!improved) return;
+        }
+    }
+
+    /** Whether a flow's line, as lineCost plans it between the placed objects, runs through something. */
+    private flowCrosses(flow: SequenceFlow): boolean {
+        return this.crossedBy(flow).length > 0;
+    }
+
+    /** The objects a flow's line, as lineCost plans it between the placed objects, really runs through. */
+    private crossedBy(flow: SequenceFlow): string[] {
+        const crossed = { ids: [] as string[], exact: true };
+        this.lineCost(flow, flow.origin, this.placed.get(flow.origin)!, flow.destination, this.placed.get(flow.destination)!, 0, undefined, crossed);
+        return crossed.ids;
+    }
+
+    /**
+     * Where the branch an object is on starts: back along its inputs (at a merge, the one on its row) to the object an
+     * unhappy flow leads into.
+     */
+    private branchStart(id: string): string | undefined {
+        const seen = new Set<string>();
+        for (let current = id; !seen.has(current); ) {
+            seen.add(current);
+            const incoming = (this.graph.incoming.get(current) ?? []).filter(f => this.placed.has(f.origin));
+            if (incoming.some(isUnhappy)) return current;
+            const y = this.placed.get(current)!.y;
+            const along = incoming.length === 1 ? incoming[0] : incoming.find(f => Math.abs(this.placed.get(f.origin)!.y - y) <= this.tolerance);
+            if (!along) return undefined;
+            current = along.origin;
+        }
+        return undefined;
+    }
+
+    /** An object and everything after it that only it leads to (every input comes from within). */
+    private blockFrom(start: string): Set<string> {
+        const block = new Set([...this.reachableFrom(start)].filter(n => this.placed.has(n)));
+        for (let changed = true; changed; ) {
+            changed = false;
+            for (const n of block) {
+                const outside = (this.graph.incoming.get(n) ?? []).some(f => this.placed.has(f.origin) && !block.has(f.origin));
+                if (n !== start && outside) {
+                    block.delete(n);
+                    changed = true;
+                }
+            }
+        }
+        return block;
+    }
+
+    /**
+     * A branch that rejoins a merge from below (or on its own row) runs along its row and then up into the merge. When
+     * that line would pass through or closer than an arrow length under another object (a loop, or another branch on
+     * the same row), the branch row moves down until it is clear.
      */
     private lowerBranchesUnderObstacles() {
         for (const [mergeId, m] of [...this.placed]) {
             if (this.obj(mergeId).$Type !== MERGE) continue;
             for (const flow of this.mergeInputs(mergeId)) {
                 const o = this.placed.get(flow.origin);
-                if (!o || o.y <= m.y + this.tolerance || m.x <= o.x) continue;
+                if (!o || o.y < m.y - this.tolerance || m.x <= o.x) continue;
+                // Only the end of a row moves with what comes before it; an origin whose row continues stays.
+                const continues = (this.graph.outgoing.get(flow.origin) ?? []).some(
+                    f => f !== flow && Math.abs((this.placed.get(f.destination)?.y ?? Infinity) - o.y) <= this.tolerance
+                );
+                if (continues) continue;
                 const row = this.branchRow(flow.origin);
                 // A row with enumeration/inheritance outcomes hanging off it stays: those keep their offset to the decision.
                 const hasCustomOutcomes = row.some(n => (this.graph.outgoing.get(n) ?? []).some(isCustomCase));
@@ -542,7 +646,9 @@ class Placer {
         if (!branch) return;
         const spot = { x: p.x, y: p.y + this.below(id) + this.gap(id) + this.above(branch.destination) };
         const following = new Set([...this.placed.keys()].filter(k => !before.placed.has(k)));
-        const shift = this.roomOnRight(branch.destination, spot, following);
+        // Every object of the branch, where it will stand when the branch runs straight down (a short branch).
+        let shift = 0;
+        for (const [n, at] of this.straightDown(branch.destination, spot)) shift = Math.max(shift, this.roomOnRight(n, at, following));
         if (shift <= 0 || shift > MAX_BRANCH_SHIFT) return;
         const normal = this.snapshot();
         this.restore(before);
@@ -555,22 +661,30 @@ class Placer {
         return force ? this.layoutFrom(id, p, true, level) : this.tryLayout(id, p, level);
     }
 
+    /** An object at `p` and, for a short branch, the objects after it where they will stand: straight below it. */
+    private straightDown(id: string, p: Point): [string, Point][] {
+        const column: [string, Point][] = [[id, p]];
+        for (let current = id, at = p; ; ) {
+            const next = (this.graph.outgoing.get(current) ?? []).filter(f => this.ids.has(f.destination) && !this.placed.has(f.destination));
+            if (next.length !== 1 || !this.continuesBranch(next[0]) || column.some(([n]) => n === next[0].destination)) return column;
+            const id2 = next[0].destination;
+            at = { x: at.x, y: at.y + this.below(current) + this.gap(current) + this.above(id2) };
+            column.push([id2, at]);
+            current = id2;
+        }
+    }
+
     /**
      * How far the objects in `movable` must move right for an object at `p` to stand clear of them on its row (0 when
      * nothing is in the way, or something that does not move is).
      */
     private roomOnRight(id: string, p: Point, movable: Set<string>): number {
-        const own = [rectAt(this.obj(id), p), labelRect(this.obj(id), p)].filter((r): r is Rect => r !== undefined);
         let shift = 0;
-        for (const [otherId, q] of this.placed) {
-            for (const other of [rectAt(this.obj(otherId), q), labelRect(this.obj(otherId), q)]) {
-                if (!other) continue;
-                for (const r of own) {
-                    if (!(r.top < other.bottom && other.top < r.bottom) || r.right + SIDE_MARGIN <= other.left) continue;
-                    if (!movable.has(otherId) || other.left <= r.left) return 0;
-                    shift = Math.max(shift, r.right + SIDE_MARGIN - other.left);
-                }
-            }
+        for (const { r, other, otherId, gap } of this.closeBy(id, p)) {
+            if (r.right + gap <= other.left) continue;
+            // Moving right helps only for what stands mostly to the right (a wide label may start further left).
+            if (!movable.has(otherId) || middle(other) <= middle(r)) return 0;
+            shift = Math.max(shift, r.right + gap - other.left);
         }
         return shift;
     }
@@ -580,19 +694,47 @@ class Placer {
      * way, or something to its right is, which moving right does not solve).
      */
     private roomForBranch(id: string, p: Point): number {
-        const own = [rectAt(this.obj(id), p), labelRect(this.obj(id), p)].filter((r): r is Rect => r !== undefined);
         let shift = 0;
-        for (const [otherId, q] of this.placed) {
-            for (const other of [rectAt(this.obj(otherId), q), labelRect(this.obj(otherId), q)]) {
-                if (!other) continue;
-                for (const r of own) {
-                    if (!(r.top < other.bottom && other.top < r.bottom) || other.right + SIDE_MARGIN <= r.left) continue;
-                    if (other.left >= r.left) return 0;
-                    shift = Math.max(shift, other.right + SIDE_MARGIN - r.left);
-                }
-            }
+        for (const { r, other, gap } of this.closeBy(id, p)) {
+            if (other.right + gap <= r.left) continue;
+            // Moving right helps only to clear what stands mostly to the left.
+            if (middle(other) >= middle(r)) return 0;
+            shift = Math.max(shift, other.right + gap - r.left);
         }
         return shift;
+    }
+
+    /**
+     * Pairs of an object's box or label at `p` and a placed box or label close enough beside it (or, for a label, just
+     * above or below it) to matter, each with the sideways gap they need: the clearance from `collides`, less what the
+     * height between them already provides.
+     */
+    private closeBy(id: string, p: Point): { r: Rect; other: Rect; otherId: string; gap: number }[] {
+        const ownBox = rectAt(this.obj(id), p);
+        const ownLabel = labelRect(this.obj(id), p);
+        const pairs: { r: Rect; other: Rect; otherId: string; gap: number }[] = [];
+        for (const [otherId, q] of this.placed) {
+            const otherBox = rectAt(this.obj(otherId), q);
+            const otherLabel = labelRect(this.obj(otherId), q);
+            const candidates: [Rect | undefined, Rect | undefined, boolean][] = [
+                [ownBox, otherBox, false],
+                [ownBox, otherLabel, true],
+                [ownLabel, otherBox, true],
+                [ownLabel, otherLabel, true]
+            ];
+            for (const [r, other, label] of candidates) {
+                if (!r || !other) continue;
+                const sideBySide = r.top < other.bottom && other.top < r.bottom;
+                // Boxes only count beside each other; a label also just above or below (it hangs under its box).
+                if (!label && !sideBySide) continue;
+                const margin = label ? (sideBySide ? SIDE_MARGIN : LABEL_MARGIN) : this.requiredDistance(id, otherId, r, other);
+                const height = Math.max(0, other.top - r.bottom, r.top - other.bottom);
+                if (height >= margin) continue;
+                // Half a pixel to spare, so the result passes `collides` despite rounding.
+                pairs.push({ r, other, otherId, gap: Math.sqrt(margin * margin - height * height) + 0.5 });
+            }
+        }
+        return pairs;
     }
 
     /** A flow inside a short branch that goes down (or up), not one drawn sideways from its decision. */
@@ -819,7 +961,16 @@ class Placer {
     }
 
     /** Length, bends and running through objects, for a flow (as thick as `thickness`) between two objects at the given positions. */
-    private lineCost(flow: SequenceFlow, fromId: string, from: Point, toId: string, to: Point, thickness = 0, moved?: Moved): number {
+    private lineCost(
+        flow: SequenceFlow,
+        fromId: string,
+        from: Point,
+        toId: string,
+        to: Point,
+        thickness = 0,
+        moved?: Moved,
+        crossed?: { ids: string[]; exact: boolean }
+    ): number {
         const [originSide, destinationSide] =
             connectionSides(flow, classify(flow, this.graph), from, to, this.tolerance) ?? [flow.originConnectionIndex, flow.destinationConnectionIndex];
         const a = attachPoint(this.obj(fromId), originSide, from);
@@ -844,14 +995,19 @@ class Placer {
             // Lines keep an arrow length of clearance from other objects, like objects in neighbouring rows do.
             margin = this.arrowLength + thickness / 2;
         }
-        const crosses = others.some(([n, q]) => {
+        // Exact: only what the line really runs through, as the check reports it (no clearance, no labels).
+        const exact = crossed?.exact ?? false;
+        const hit = others.filter(([n, q]) => {
             const r = rectAt(this.obj(n), q);
+            if (exact) return isFlowObject(this.obj(n)) && routeCrosses(route, r);
             const label = labelRect(this.obj(n), q);
             return (
                 routeCrosses(route, { left: r.left - margin, right: r.right + margin, top: r.top - margin, bottom: r.bottom + margin }) ||
                 (label !== undefined && routeCrosses(route, label))
             );
         });
+        crossed?.ids.push(...hit.map(([n]) => n));
+        const crosses = hit.length > 0;
         const dx = Math.abs(to.x - from.x);
         const dy = Math.abs(to.y - from.y);
         const straight = dx <= this.tolerance || dy <= this.tolerance;
@@ -1106,9 +1262,11 @@ function updateFlows(graph: Graph, settings: Settings, moved: Set<string>) {
         const keptDirection = keepsDecisionOutcome(flow, settings) || keepsBranchDirection(flow, graph, settings);
 
         let changed = moved.has(flow.origin) || moved.has(flow.destination);
-        const sides = keptDirection
-            ? undefined
-            : connectionSides(flow, classify(flow, graph), origin.relativeMiddlePoint, destination.relativeMiddlePoint, settings.tolerance);
+        const kind = classify(flow, graph);
+        let sides = keptDirection ? undefined : connectionSides(flow, kind, origin.relativeMiddlePoint, destination.relativeMiddlePoint, settings.tolerance);
+        if (sides && kind === "rejoin" && sides[0] !== sides[1] && flow.line.$Type === "Microflows$BezierCurve") {
+            sides = aroundObstacles(origin, destination, sides, uTurnObstacles(graph, origin, destination), settings.arrowLength);
+        }
         if (sides && (flow.originConnectionIndex !== sides[0] || flow.destinationConnectionIndex !== sides[1])) {
             flow.originConnectionIndex = sides[0];
             flow.destinationConnectionIndex = sides[1];
@@ -1143,6 +1301,24 @@ function updateFlows(graph: Graph, settings: Settings, moved: Set<string>) {
  * both control points on the corner of an L, at the turns of an S, or below/above both ends of a U. A straight arrow
  * keeps Studio Pro's own short vectors. Control points are relative to the end they belong to.
  */
+/**
+ * A line into a merge that would run through, or right along, another object leaves from below (or above) instead and
+ * curves around underneath (or over the top) into the merge from that side, when that way is clear.
+ */
+function aroundObstacles(origin: MfObject, destination: MfObject, sides: [number, number], obstacles: Rect[], arrowLength: number): [number, number] {
+    const margin = arrowLength / 2;
+    const inflated = obstacles.map(r => ({ left: r.left - margin, right: r.right + margin, top: r.top - margin, bottom: r.bottom + margin }));
+    const a = attachPoint(origin, sides[0]);
+    const b = attachPoint(destination, sides[1]);
+    const route = routeBetween(a, sides[0], b, sides[1], arrowLength + 1);
+    if (!inflated.some(r => routeCrosses(route, r))) return sides;
+    for (const side of [BOTTOM, TOP]) {
+        const u = bestUTurn(origin, origin.relativeMiddlePoint, destination, destination.relativeMiddlePoint, side, obstacles, arrowLength);
+        if (u.clear) return [u.side, u.side];
+    }
+    return sides;
+}
+
 /** What a U-turn between two objects must keep clear of: every other object (with its labels) in the same container. */
 function uTurnObstacles(graph: Graph, origin: MfObject, destination: MfObject): Rect[] {
     const container = graph.nodes.get(origin.$ID)!.container;

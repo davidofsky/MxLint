@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Microflows } from "@mendix/extensions-api";
-import { bezierPoints, buildGraph, rectAt, useLabels, useTextMeasurer } from "../src/core/graph";
+import { bezierPoints, buildGraph, drawnRect, rectAt, useLabels, useTextMeasurer } from "../src/core/graph";
 import { fixLayout } from "../src/core/layout";
 import { lintFlowDocument } from "../src/core/lint";
 import { DEFAULT_SETTINGS } from "../src/core/settings";
@@ -788,9 +788,10 @@ test("a short false branch stands straight below its decision, end event include
     assert.deepEqual(lintFlowDocument(mf, three), []);
 });
 
-test("a U-turn goes over the top when a branch row blocks the way underneath", () => {
+test("a U-turn finds a way past a branch row underneath: between the rows, or else over the top", () => {
     // From a screenshot: the first decision's false branch runs right underneath the second decision, whose false
-    // outcome U-turns to the merge after the loop. Underneath is blocked straight away, so it goes over instead.
+    // outcome U-turns to the merge after the loop. Below that branch row is blocked, so it goes between the rows (or
+    // over the top when that does not fit).
     const b = new FlowBuilder();
     const start = b.start(0, 0);
     const first = b.decision(150, 0);
@@ -816,7 +817,7 @@ test("a U-turn goes over the top when a branch row blocks the way underneath", (
 
     fixLayout(mf, short);
 
-    assert.deepEqual([u.originConnectionIndex, u.destinationConnectionIndex], [0, 0], "over the top");
+    assert.equal(u.originConnectionIndex, u.destinationConnectionIndex, "a U-turn");
     const messages = lintFlowDocument(mf, short).map(v => v.message);
     assert.ok(!messages.some(m => m.includes("runs through")), messages.join("; "));
 });
@@ -1031,4 +1032,76 @@ test("activities get their default height back, and the lint reports any other h
 
     assert.equal(tall.size.height, 60);
     assert.deepEqual(heights(), []);
+});
+
+test("a branch behind another branch on its row moves down, so its line into their merge does not run through it", () => {
+    // From VAL_PurchaseOrder: the first decision's false outcome rejoins the merge at the end of the second decision's
+    // branch, on the same row, with that whole branch in between.
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const first = b.decision(150, 0);
+    const second = b.decision(300, 0);
+    const end = b.end(500, 0);
+    const feedback = b.activity(150, 150);
+    const step1 = b.activity(300, 150);
+    const step2 = b.activity(450, 150);
+    const merge = b.merge(600, 150);
+    const mergeEnd = b.end(700, 150);
+    b.flow(start, first);
+    b.flow(first, second, { caseValue: "true" });
+    b.flow(second, end, { caseValue: "true" });
+    b.flow(first, feedback, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(second, step1, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(step1, step2);
+    b.flow(step2, merge);
+    b.flow(feedback, merge, { bezier: true });
+    b.flow(merge, mergeEnd);
+    const mf = b.build();
+
+    fixLayout(mf, settings);
+
+    assertNoOverlaps(mf);
+    const messages = lintFlowDocument(mf, settings).map(v => v.message);
+    assert.ok(!messages.some(m => m.includes("runs through")), messages.join("; "));
+    // Nor does it run right along them: lines into the merge keep half an arrow length from every other object.
+    const graph = buildGraph(mf);
+    for (const flow of graph.flows.filter(f => f.destination === merge.$ID)) {
+        const from = graph.nodes.get(flow.origin)!.obj;
+        for (const p of bezierPoints(flow, from, merge)) {
+            for (const other of [feedback, step1, step2, first, second, start, end, mergeEnd].filter(o => o !== from)) {
+                const r = drawnRect(other, other.relativeMiddlePoint);
+                const gap = Math.hypot(Math.max(0, r.left - p.x, p.x - r.right), Math.max(0, r.top - p.y, p.y - r.bottom));
+                assert.ok(gap >= 50 / 2 - 1, `line from ${from.$ID} passes ${gap.toFixed(0)}px from ${other.$ID}`);
+            }
+        }
+    }
+});
+
+test("a long variable name in a branch makes the arrow before its decision longer, it does not push the branch down", () => {
+    // From VAL_PurchaseOrder: the label under the false branch's activity hangs just under the branch beside it.
+    const narrow = { ...settings, arrowLength: 20 };
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const call = b.activity(150, 0);
+    const split = b.decision(300, 0);
+    const end = b.end(450, 0);
+    const log = b.activity(150, 100);
+    const logEnd = b.end(150, 200);
+    const retrieve = b.retrieve(300, 120);
+    (retrieve.action as unknown as { outputVariableName: string }).outputVariableName = "DH_Supplier_1DH_Supplier_1DH_Supplier_1"; // 273px
+    const retrieveEnd = b.end(300, 220);
+    b.flow(start, call);
+    b.flow(call, split);
+    b.flow(split, end, { caseValue: "true" });
+    b.flow(call, log, { errorHandler: true, origin: 2, destination: 0 });
+    b.flow(log, logEnd, { origin: 2, destination: 0 });
+    b.flow(split, retrieve, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(retrieve, retrieveEnd, { origin: 2, destination: 0 });
+    const mf = b.build();
+
+    fixLayout(mf, narrow);
+
+    assertNoOverlaps(mf);
+    assert.equal(retrieve.relativeMiddlePoint.y, split.relativeMiddlePoint.y + 30 + 50 + 30, "the branch stays on its first row");
+    assert.deepEqual(lintFlowDocument(mf, narrow), []);
 });
