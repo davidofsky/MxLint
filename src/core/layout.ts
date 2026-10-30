@@ -1,6 +1,6 @@
 import type { Microflows, Primitives } from "@mendix/extensions-api";
 import {
-    ACTIVITY_HEIGHT, attachPoint, BOTTOM, buildGraph, LABEL_MARGIN, rowGap, SIDE_MARGIN, classify, drawnRect, FlowDocument, Graph, isBranchEnd, iteratorZone, runsSideways, shortBranchStart, isCustomCase, isFlowObject, isUnhappy, labelHeight, labelOverflow, labelRect, LEFT, MfObject, Point, rectAt, Rect,
+    ACTIVITY_HEIGHT, approximateRoute, attachPoint, BOTTOM, buildGraph, LABEL_MARGIN, rowGap, SIDE_MARGIN, classify, drawnRect, FlowDocument, Graph, isBranchEnd, iteratorZone, runsSideways, shortBranchStart, isCustomCase, isFlowObject, isUnhappy, labelHeight, labelOverflow, labelRect, LEFT, MfObject, Point, rectAt, Rect,
     RIGHT, ROOT, routeBetween, routeCrosses, SequenceFlow, SIDE_DIRECTIONS, spacingRect, TOP
 } from "./graph";
 import { captionWidth } from "./captions";
@@ -266,10 +266,10 @@ function uTurnCurve(a: Point, b: Point, side: number, obstacles: Rect[], arrowLe
 
 /**
  * A U-turn between two objects on the side it was planned on, or around the opposite side (e.g. over the top instead of
- * underneath) when that side is clear and the planned one is blocked, or would have to go much further out (under a
- * stack of branch rows rather than one row).
+ * underneath) when that side is clear and the planned one is blocked, crosses more of the other `lines`, or would have
+ * to go much further out (under a stack of branch rows rather than one row).
  */
-function bestUTurn(from: MfObject, fromAt: Point, to: MfObject, toAt: Point, side: number, obstacles: Rect[], arrowLength: number) {
+function bestUTurn(from: MfObject, fromAt: Point, to: MfObject, toAt: Point, side: number, obstacles: Rect[], arrowLength: number, lines: Point[][] = []) {
     const attempt = (s: number) => {
         const a = attachPoint(from, s, fromAt);
         const b = attachPoint(to, s, toAt);
@@ -279,8 +279,28 @@ function bestUTurn(from: MfObject, fromAt: Point, to: MfObject, toAt: Point, sid
     const other = attempt((side + 2) % 4);
     // Underneath may go about one branch row (an activity with its arrows) deeper than over the top.
     const extra = ACTIVITY_HEIGHT + 3 * arrowLength;
+    if (planned.clear && other.clear) {
+        const crossings = (u: typeof planned) => {
+            const curve = cubicPoints(u.a, u.p1, u.p2, u.b);
+            return lines.filter(line => polylinesCross(curve, line)).length;
+        };
+        const [mine, theirs] = [crossings(planned), crossings(other)];
+        if (mine !== theirs) return mine < theirs ? planned : other;
+    }
     if (planned.clear && (!other.clear || planned.depth <= other.depth + extra)) return planned;
     return other.clear ? other : planned;
+}
+
+/** Whether two lines (as points along them) cross each other. */
+function polylinesCross(p: Point[], q: Point[]): boolean {
+    const turn = (a: Point, b: Point, c: Point) => Math.sign((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
+    for (let i = 1; i < p.length; i++) {
+        for (let j = 1; j < q.length; j++) {
+            const [a, b, c, d] = [p[i - 1], p[i], q[j - 1], q[j]];
+            if (turn(a, b, c) * turn(a, b, d) < 0 && turn(c, d, a) * turn(c, d, b) < 0) return true;
+        }
+    }
+    return false;
 }
 
 /** Points along a cubic curve from `a` to `b` with control points `p1` and `p2`. */
@@ -599,7 +619,8 @@ class Placer {
             const into = this.graph.incoming.get(id)?.[0];
             const drawnUp =
                 !isBranchEnd(flow, this.graph) && this.obj(flow.destination).relativeMiddlePoint.y < this.obj(id).relativeMiddlePoint.y - this.tolerance;
-            const preferUp = isBranchEnd(flow, this.graph) && into !== undefined && (this.placed.get(into.origin)?.y ?? p.y) > p.y;
+            const preferUp =
+                (isBranchEnd(flow, this.graph) && into !== undefined && (this.placed.get(into.origin)?.y ?? p.y) > p.y) || this.loopsBackOverBranch(id, flow);
             if (!this.placeBranch(id, p, flow.destination, force, level + 1, preferUp, drawnUp)) return false;
         }
         for (const flow of custom) {
@@ -618,8 +639,9 @@ class Placer {
             f => isUnhappy(f) && this.ids.has(f.destination) && !this.placed.has(f.destination) && this.obj(f.destination).$Type !== "Microflows$ExclusiveMerge"
         );
         if (!branch) return false;
-        const firstRow = p.y + this.below(id) + this.gap(id) + this.above(branch.destination);
-        const shift = this.roomForBranch(branch.destination, { x: p.x, y: firstRow });
+        const [[, first]] = this.branchColumn(id, p, branch);
+        const firstRow = first.y;
+        const shift = this.roomForBranch(branch.destination, first);
         if (shift <= 0 || shift > MAX_BRANCH_SHIFT) return false;
         const before = this.snapshot();
         if (this.attempt(id, { x: p.x + shift, y: p.y }, level, force) && Math.abs(this.placed.get(branch.destination)!.y - firstRow) < 0.5) return true;
@@ -644,16 +666,27 @@ class Placer {
     ) {
         const branch = branches.find(f => isUnhappy(f) && !this.placed.has(f.destination) && this.obj(f.destination).$Type !== "Microflows$ExclusiveMerge");
         if (!branch) return;
-        const spot = { x: p.x, y: p.y + this.below(id) + this.gap(id) + this.above(branch.destination) };
+        const column = this.branchColumn(id, p, branch);
+        const spot = column[0][1];
         const following = new Set([...this.placed.keys()].filter(k => !before.placed.has(k)));
-        // Every object of the branch, where it will stand when the branch runs straight down (a short branch).
+        // Every object of the branch, where it will stand when the branch runs straight down (a short branch), or up.
         let shift = 0;
-        for (const [n, at] of this.straightDown(branch.destination, spot)) shift = Math.max(shift, this.roomOnRight(n, at, following));
+        for (const [n, at] of column) shift = Math.max(shift, this.roomOnRight(n, at, following));
         if (shift <= 0 || shift > MAX_BRANCH_SHIFT) return;
         const normal = this.snapshot();
         this.restore(before);
         if (this.attempt(nextId, { x: next.x + shift, y: next.y }, level, force) && !this.collides(branch.destination, spot)) return;
         this.restore(normal);
+    }
+
+    /**
+     * Where a branch's first object stands: one arrow below its decision (at `p`), or above it for a branch that loops
+     * back over another branch (see loopsBackOverBranch). Only a branch going down continues in a column.
+     */
+    private branchColumn(originId: string, p: Point, branch: SequenceFlow): [string, Point][] {
+        const id = branch.destination;
+        if (this.loopsBackOverBranch(originId, branch, p)) return [[id, { x: p.x, y: p.y - this.above(originId) - this.gap(originId) - this.below(id) }]];
+        return this.straightDown(id, { x: p.x, y: p.y + this.below(originId) + this.gap(originId) + this.above(id) });
     }
 
     /** Places an object and what follows it: as an attempt that may fail, or forced (the main row always gets placed). */
@@ -735,6 +768,44 @@ class Placer {
             }
         }
         return pairs;
+    }
+
+    /**
+     * Where a branch leads back to: following it (through merges) to the first object already placed, when that lies
+     * left of the decision the branch starts at. Undefined for a branch that does not loop back.
+     */
+    private loopBackTarget(originId: string, branch: SequenceFlow, at = this.placed.get(originId)!): string | undefined {
+        const seen = new Set<string>([originId]);
+        for (let current = branch.destination; !seen.has(current); ) {
+            seen.add(current);
+            if (this.placed.has(current)) return this.placed.get(current)!.x < at.x ? current : undefined;
+            const outgoing = (this.graph.outgoing.get(current) ?? []).filter(f => this.ids.has(f.destination));
+            if (outgoing.length !== 1) return undefined;
+            current = outgoing[0].destination;
+        }
+        return undefined;
+    }
+
+    /**
+     * Whether a branch loops back (to the left) past another branch hanging down from the row in between: its line back
+     * would cross that branch's line, so it goes up instead and loops back over the top. Branches that loop back to the
+     * same place go up alike, so they do not count.
+     */
+    private loopsBackOverBranch(originId: string, branch: SequenceFlow, at = this.placed.get(originId)!): boolean {
+        const target = this.loopBackTarget(originId, branch, at);
+        if (!target) return false;
+        // Back along the row from the decision to where the branch loops back to.
+        const between: string[] = [];
+        for (let current = originId; current !== target; ) {
+            const into = (this.graph.incoming.get(current) ?? []).filter(f => !isUnhappy(f) && !isCustomCase(f) && this.ids.has(f.origin));
+            const along = into.find(f => this.placed.has(f.origin) && Math.abs(this.placed.get(f.origin)!.y - at.y) <= this.tolerance);
+            if (!along || between.includes(along.origin)) return false;
+            current = along.origin;
+            if (current !== target) between.push(current);
+        }
+        return between.some(n =>
+            (this.graph.outgoing.get(n) ?? []).some(f => isUnhappy(f) && this.ids.has(f.destination) && this.loopBackTarget(n, f) !== target)
+        );
     }
 
     /** A flow inside a short branch that goes down (or up), not one drawn sideways from its decision. */
@@ -819,6 +890,7 @@ class Placer {
         const inputs = this.placedInputs(id);
         if (inputs.length === 0) return;
         const level = this.mainInput(inputs).level;
+        if (this.placeUnderTarget(id, inputs, level)) return;
         const score = (points: Point[]) => points.map(p => ({ p, cost: this.mergeCost(id, p, inputs) })).sort((a, b) => a.cost - b.cost);
         let candidates = score(this.mergeCandidates(id, inputs));
         // When every usual spot has a line through something, or only works by going over the top, look further right;
@@ -848,13 +920,42 @@ class Placer {
     }
 
     /**
+     * A merge that only gathers loop-backs, leading back to something further left, goes right under (or over) that:
+     * its line runs straight up (or down), and the loop-backs come in from the right. Preferably on the row they come
+     * from, so they come in level instead of hooking into it; else on the first row down where it fits.
+     */
+    private placeUnderTarget(id: string, inputs: MergeInput[], level: number): boolean {
+        if (!this.gathersLoopBacks(id)) return false;
+        const outgoing = (this.graph.outgoing.get(id) ?? []).filter(f => this.ids.has(f.destination));
+        const target = outgoing.length === 1 ? this.placed.get(outgoing[0].destination) : undefined;
+        if (!target || !inputs.every(i => i.origin.x > target.x)) return false;
+        const first = target.y + this.below(outgoing[0].destination) + this.arrowLength + this.above(id);
+        const firstAbove = target.y - this.above(outgoing[0].destination) - this.arrowLength - this.below(id);
+        const ys = new Set([...inputs.map(i => i.origin.y), ...[...this.placed.values()].map(q => q.y)].filter(y => y >= first - this.tolerance));
+        const rows = [...new Set(inputs.map(i => i.origin.y))]
+            .filter(y => y >= first - this.tolerance || y <= firstAbove + this.tolerance)
+            .sort((a, b) => Math.abs(a - target.y) - Math.abs(b - target.y));
+        for (const y of [...rows, first, ...[...ys].sort((a, b) => a - b)]) {
+            if (this.tryLayout(id, { x: target.x, y }, level)) return true;
+        }
+        return false;
+    }
+
+    /** A merge whose every input comes from further along the flow. */
+    private gathersLoopBacks(id: string): boolean {
+        const downstream = this.reachableFrom(id);
+        const incoming = (this.graph.incoming.get(id) ?? []).filter(f => this.ids.has(f.origin));
+        return incoming.length > 0 && incoming.every(f => downstream.has(f.origin));
+    }
+
+    /**
      * Once everything is placed, a merge that only leads into another merge moves to its cheapest spot again,
      * now that all lines around it are known.
      */
     private replaceConnectingMerges() {
         for (let pass = 0; pass < 2; pass++) {
             for (const id of [...this.placed.keys()]) {
-                if (!this.isConnectingMerge(id)) continue;
+                if (!this.isConnectingMerge(id) || this.gathersLoopBacks(id)) continue;
                 const inputs = this.placedInputs(id);
                 if (inputs.length === 0) continue;
 
@@ -981,6 +1082,8 @@ class Placer {
         let route: Point[];
         let margin: number;
         let flipCost = 0;
+        // A U-turn that finds no clear way squeezes past objects; those count as run through, even in an exact check.
+        let squeezed = false;
         if (originSide === destinationSide) {
             // A U-turn becomes one curve with slanted sides: check that curve, exactly as updateFlows will draw it, on
             // whichever side (under or over) it will take.
@@ -990,6 +1093,7 @@ class Placer {
             margin = this.arrowLength / 2;
             // Going around the other side (over instead of under) is a way out, not a preference.
             if (u.side !== originSide) flipCost = ABOVE_COST;
+            squeezed = !u.clear;
         } else {
             route = routeBetween(a, originSide, b, destinationSide, this.arrowLength + 1);
             // Lines keep an arrow length of clearance from other objects, like objects in neighbouring rows do.
@@ -999,10 +1103,11 @@ class Placer {
         const exact = crossed?.exact ?? false;
         const hit = others.filter(([n, q]) => {
             const r = rectAt(this.obj(n), q);
-            if (exact) return isFlowObject(this.obj(n)) && routeCrosses(route, r);
+            const around = { left: r.left - margin, right: r.right + margin, top: r.top - margin, bottom: r.bottom + margin };
+            if (exact) return isFlowObject(this.obj(n)) && routeCrosses(route, squeezed ? around : r);
             const label = labelRect(this.obj(n), q);
             return (
-                routeCrosses(route, { left: r.left - margin, right: r.right + margin, top: r.top - margin, bottom: r.bottom + margin }) ||
+                routeCrosses(route, around) ||
                 (label !== undefined && routeCrosses(route, label))
             );
         });
@@ -1120,7 +1225,10 @@ class Placer {
     /** Flows into a merge, except flows that loop back from after it. */
     private mergeInputs(id: string): SequenceFlow[] {
         const downstream = this.reachableFrom(id);
-        return (this.graph.incoming.get(id) ?? []).filter(f => this.ids.has(f.origin) && !downstream.has(f.origin));
+        const incoming = (this.graph.incoming.get(id) ?? []).filter(f => this.ids.has(f.origin));
+        const inputs = incoming.filter(f => !downstream.has(f.origin));
+        // A merge that only gathers loop-backs (each from further along the flow) is placed from those.
+        return inputs.length > 0 ? inputs : incoming;
     }
 
     private tryLayout(id: string, p: Point, level: number): boolean {
@@ -1267,6 +1375,9 @@ function updateFlows(graph: Graph, settings: Settings, moved: Set<string>) {
         if (sides && kind === "rejoin" && sides[0] !== sides[1] && flow.line.$Type === "Microflows$BezierCurve") {
             sides = aroundObstacles(origin, destination, sides, uTurnObstacles(graph, origin, destination), settings.arrowLength);
         }
+        if (sides && kind === "rejoin" && sides[0] === BOTTOM && sides[1] === BOTTOM && flow.line.$Type === "Microflows$BezierCurve") {
+            sides = straightBack(flow, graph, origin, destination, settings) ?? sides;
+        }
         if (sides && (flow.originConnectionIndex !== sides[0] || flow.destinationConnectionIndex !== sides[1])) {
             flow.originConnectionIndex = sides[0];
             flow.destinationConnectionIndex = sides[1];
@@ -1276,7 +1387,10 @@ function updateFlows(graph: Graph, settings: Settings, moved: Set<string>) {
         // and goes around the other side (over instead of under) when only that side is clear.
         const uTurn = flow.originConnectionIndex === flow.destinationConnectionIndex;
         if (uTurn && !keptDirection && flow.line.$Type === "Microflows$BezierCurve") {
-            const best = bestUTurn(origin, origin.relativeMiddlePoint, destination, destination.relativeMiddlePoint, flow.originConnectionIndex, uTurnObstacles(graph, origin, destination), settings.arrowLength);
+            const best = bestUTurn(
+                origin, origin.relativeMiddlePoint, destination, destination.relativeMiddlePoint, flow.originConnectionIndex,
+                uTurnObstacles(graph, origin, destination), settings.arrowLength, otherLines(graph, flow)
+            );
             if (best.side !== flow.originConnectionIndex) {
                 flow.originConnectionIndex = best.side;
                 flow.destinationConnectionIndex = best.side;
@@ -1317,6 +1431,41 @@ function aroundObstacles(origin: MfObject, destination: MfObject, sides: [number
         if (u.clear) return [u.side, u.side];
     }
     return sides;
+}
+
+/**
+ * A loop-back on the row of the merge it goes to (further left) runs straight into the merge's right side, instead of
+ * a U-turn underneath, when that side is free (the merge leads on up or down) and nothing is in the way.
+ */
+function straightBack(flow: SequenceFlow, graph: Graph, origin: MfObject, destination: MfObject, settings: Settings): [number, number] | undefined {
+    if (destination.$Type !== "Microflows$ExclusiveMerge") return undefined;
+    if (Math.abs(origin.relativeMiddlePoint.y - destination.relativeMiddlePoint.y) > settings.tolerance) return undefined;
+    const others = [...(graph.incoming.get(destination.$ID) ?? []), ...(graph.outgoing.get(destination.$ID) ?? [])].filter(f => f !== flow);
+    if (others.some(f => (f.destination === destination.$ID ? f.destinationConnectionIndex : f.originConnectionIndex) === RIGHT)) return undefined;
+    const margin = settings.arrowLength / 2;
+    const route = [attachPoint(origin, LEFT), attachPoint(destination, RIGHT)];
+    const blocked = uTurnObstacles(graph, origin, destination).some(r =>
+        routeCrosses(route, { left: r.left - margin, right: r.right + margin, top: r.top - margin, bottom: r.bottom + margin })
+    );
+    return blocked ? undefined : [LEFT, RIGHT];
+}
+
+/** The lines of the other flows in the same container, except those sharing an end with this flow. */
+function otherLines(graph: Graph, flow: SequenceFlow): Point[][] {
+    const container = graph.nodes.get(flow.origin)!.container;
+    const ends = [flow.origin, flow.destination];
+    return graph.flows
+        .filter(f => f !== flow && !ends.includes(f.origin) && !ends.includes(f.destination) && graph.nodes.get(f.origin)?.container === container)
+        .flatMap(f => {
+            const [origin, destination] = [graph.nodes.get(f.origin)?.obj, graph.nodes.get(f.destination)?.obj];
+            if (!origin || !destination) return [];
+            if (f.line.$Type !== "Microflows$BezierCurve") return [approximateRoute(f, origin, destination)];
+            // A curve as Studio Pro draws it, from its control vectors.
+            const a = attachPoint(origin, f.originConnectionIndex);
+            const b = attachPoint(destination, f.destinationConnectionIndex);
+            const { originControlVector: v, destinationControlVector: w } = f.line;
+            return [cubicPoints(a, { x: a.x + v.width, y: a.y + v.height }, { x: b.x + w.width, y: b.y + w.height }, b)];
+        });
 }
 
 /** What a U-turn between two objects must keep clear of: every other object (with its labels) in the same container. */
