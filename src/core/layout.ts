@@ -577,6 +577,46 @@ class Placer {
 
     /** Places what comes after an object that is in place: the chain to its right, its branches and custom outcomes. */
     private placeOutgoing(id: string, p: Point, force: boolean, level: number): boolean {
+        const start = this.snapshot();
+        if (!this.placeOutgoingOnce(id, p, force, level)) return false;
+        if (this.forcedPlacements === start.forced) return true;
+        // Something could only be placed overlapping. When the branches hanging down from what follows on this row are
+        // in the way, those go up instead, if that leaves fewer overlaps.
+        const row = [...this.placed.keys()].filter(n => !start.placed.has(n) && n !== id && Math.abs(this.placed.get(n)!.y - p.y) <= this.tolerance);
+        const down = row.flatMap(n =>
+            (this.graph.outgoing.get(n) ?? [])
+                .filter(f => isUnhappy(f) && this.placed.has(f.destination) && !start.placed.has(f.destination) && this.placed.get(f.destination)!.y > p.y)
+                .map(f => f.destination)
+                .filter(d => !this.upFirst.has(d))
+        );
+        if (down.length === 0) return true;
+        const result = this.snapshot();
+        const overlapping = this.overlapCount(start);
+        this.restore(start);
+        for (const d of down) this.upFirst.add(d);
+        if (this.placeOutgoingOnce(id, p, force, level) && this.overlapCount(start) < overlapping) return true;
+        for (const d of down) this.upFirst.delete(d);
+        this.restore(result);
+        return true;
+    }
+
+    /** How many objects placed since `start` overlap another object. */
+    private overlapCount(start: ReturnType<Placer["snapshot"]>): number {
+        const added = [...this.placed].filter(([n]) => !start.placed.has(n));
+        return added.filter(([n, q]) => {
+            const r = rectAt(this.obj(n), q);
+            return [...this.placed].some(([m, o]) => {
+                if (m === n) return false;
+                const other = rectAt(this.obj(m), o);
+                return r.left < other.right && other.left < r.right && r.top < other.bottom && other.top < r.bottom;
+            });
+        }).length;
+    }
+
+    /** Branches that go up first: they were in the way of a branch placed after them (see placeOutgoing). */
+    private upFirst = new Set<string>();
+
+    private placeOutgoingOnce(id: string, p: Point, force: boolean, level: number): boolean {
         const forward: SequenceFlow[] = [];
         const branches: SequenceFlow[] = [];
         const custom: SequenceFlow[] = [];
@@ -620,7 +660,9 @@ class Placer {
             const drawnUp =
                 !isBranchEnd(flow, this.graph) && this.obj(flow.destination).relativeMiddlePoint.y < this.obj(id).relativeMiddlePoint.y - this.tolerance;
             const preferUp =
-                (isBranchEnd(flow, this.graph) && into !== undefined && (this.placed.get(into.origin)?.y ?? p.y) > p.y) || this.loopsBackOverBranch(id, flow);
+                (isBranchEnd(flow, this.graph) && into !== undefined && (this.placed.get(into.origin)?.y ?? p.y) > p.y) ||
+                this.loopsBackOverBranch(id, flow) ||
+                this.upFirst.has(flow.destination);
             if (!this.placeBranch(id, p, flow.destination, force, level + 1, preferUp, drawnUp)) return false;
         }
         for (const flow of custom) {
