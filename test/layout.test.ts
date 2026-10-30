@@ -1105,3 +1105,105 @@ test("a long variable name in a branch makes the arrow before its decision longe
     assert.equal(retrieve.relativeMiddlePoint.y, split.relativeMiddlePoint.y + 30 + 50 + 30, "the branch stays on its first row");
     assert.deepEqual(lintFlowDocument(mf, narrow), []);
 });
+
+test("a U-turn goes over the top when underneath it would cross another branch's lines", () => {
+    // From a flow: the first decision's false outcome U-turns to the merge after an activity, whose error handler leads
+    // to a second decision whose true outcome rejoins that merge. Underneath, the U-turn would cross those lines; over
+    // the top it crosses nothing.
+    const narrow = { ...settings, arrowLength: 20, variableLabelGap: 30 };
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const first = b.decision(150, 0);
+    const act = b.activity(330, 0);
+    const merge = b.merge(510, 0);
+    const end = b.end(650, 0);
+    const second = b.decision(330, 100);
+    const notFound = b.activity(330, 220);
+    const notFoundEnd = b.end(330, 330);
+    b.flow(start, first);
+    b.flow(first, act, { caseValue: "true" });
+    b.flow(act, merge);
+    b.flow(merge, end);
+    b.flow(act, second, { errorHandler: true, origin: 2, destination: 0 });
+    b.flow(second, merge, { caseValue: "true", origin: 1, destination: 2, bezier: true });
+    b.flow(second, notFound, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(notFound, notFoundEnd, { origin: 2, destination: 0 });
+    const u = b.flow(first, merge, { caseValue: "false", origin: 2, destination: 2, bezier: true });
+    const mf = b.build();
+
+    fixLayout(mf, narrow);
+
+    assert.deepEqual([u.originConnectionIndex, u.destinationConnectionIndex], [0, 0], "over the top");
+    assert.deepEqual(lintFlowDocument(mf, narrow), []);
+});
+
+test("a merge that only gathers loop-backs goes under the merge it leads back to", () => {
+    // From a screenshot: two retry branches meet in a merge of their own, which leads back to the merge before them.
+    // That merge's inputs all come from further along, so it was never placed and its lines ran through everything.
+    const narrow = { ...settings, arrowLength: 20, variableLabelGap: 30 };
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const merge = b.merge(100, 0);
+    const act = b.activity(250, 0);
+    const found = b.decision(400, 0);
+    const workday = b.decision(550, 0);
+    const end = b.end(700, 0);
+    const retry1 = b.activity(400, 150);
+    const retry2 = b.activity(550, 150);
+    const back = b.merge(300, -200); // dropped above the row
+    b.flow(start, merge);
+    b.flow(merge, act);
+    b.flow(act, found);
+    b.flow(found, workday, { caseValue: "true" });
+    b.flow(workday, end, { caseValue: "true" });
+    b.flow(found, retry1, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(workday, retry2, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(retry1, back, { bezier: true });
+    b.flow(retry2, back, { bezier: true });
+    b.flow(back, merge, { bezier: true });
+    const mf = b.build();
+
+    const result = fixLayout(mf, narrow);
+
+    assert.deepEqual(result.warnings, []);
+    assert.equal(back.relativeMiddlePoint.x, merge.relativeMiddlePoint.x, "right under the merge");
+    assert.ok(back.relativeMiddlePoint.y > merge.relativeMiddlePoint.y, "below it");
+    assert.deepEqual(lintFlowDocument(mf, narrow), []);
+});
+
+test("branches that loop back past a branch hanging down go up, so their lines cannot cross it", () => {
+    // From a screenshot: between the merge and the two retry decisions, another decision's false branch goes down. Retry
+    // branches underneath would loop back across its line; above the row nothing is in the way.
+    const narrow = { ...settings, arrowLength: 20, variableLabelGap: 30 };
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const merge = b.merge(100, 0);
+    const check = b.decision(250, 0);
+    const found = b.decision(400, 0);
+    const workday = b.decision(550, 0);
+    const end = b.end(700, 0);
+    const tooLate = b.activity(250, 150);
+    const tooLateEnd = b.end(400, 150);
+    const retry1 = b.activity(400, 150);
+    const retry2 = b.activity(550, 150);
+    const back = b.merge(300, 300);
+    b.flow(start, merge);
+    b.flow(merge, check);
+    b.flow(check, found, { caseValue: "true" });
+    b.flow(check, tooLate, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(tooLate, tooLateEnd);
+    b.flow(found, workday, { caseValue: "true" });
+    b.flow(workday, end, { caseValue: "true" });
+    b.flow(found, retry1, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(workday, retry2, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(retry1, back, { bezier: true });
+    b.flow(retry2, back, { bezier: true });
+    b.flow(back, merge, { bezier: true });
+    const mf = b.build();
+
+    fixLayout(mf, narrow);
+
+    for (const retry of [retry1, retry2]) assert.ok(retry.relativeMiddlePoint.y < found.relativeMiddlePoint.y, "above the row");
+    assert.ok(tooLate.relativeMiddlePoint.y > check.relativeMiddlePoint.y, "the other branch stays down");
+    assert.deepEqual(lintFlowDocument(mf, narrow), []);
+});
