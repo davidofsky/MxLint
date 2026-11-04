@@ -28,7 +28,8 @@ Like Studio Pro, the label is two lines: the variable name and its type (e.g. "L
 measured in the editor's 11px Segoe UI, so the visible texts end up 8px apart. When a type cannot be worked out, the longest likely text is assumed. Other
 objects only need to keep clear of a label, not a full arrow length.
 
-Settings live in `mxlint.json` in the app directory (commit it so the team shares them):
+Settings live in `mxlint.json` in the app directory. They are your own: add `/mxlint.json` to the app's `.gitignore`
+(next to `/project-settings.user.json`) so every developer keeps theirs:
 
 ```json
 { "arrowLength": 20, "decisionArrowLength": 50, "tolerance": 2, "autoFix": true, "autoFixDelay": 1.5, "variableLabelGap": 30, "keepAnnotationsInLoops": true, "fixHappyPath": true, "shortBranchActions": 3 }
@@ -62,7 +63,7 @@ the extension API cannot rename a document the way Studio Pro does, updating eve
 - **Auto-fix** (on by default): Studio Pro has no save event for extensions, so the flow in the active editor is
   fixed once you have not changed it for `autoFixDelay` seconds (default 1.5). Undo/redo does not trigger a fix, so an undone fix stays undone until
   your next edit. Objects that are not connected yet are left where they are.
-- **Fix by hand**: right-click a microflow/nanoflow in the App Explorer and choose *Fix layout*; or
+- **Fix by hand**: right-click a microflow, nanoflow or rule in the App Explorer and choose *Fix layout*; or
   *Extensions > MxLint > Fix layout of active flow*, or the button in the settings panel. Undo reverts a fix.
   Studio Pro does not show extension menus when right-clicking inside the microflow editor.
 - **Settings panel**: *Extensions > MxLint > Settings* — auto-fix switch and delay, arrow lengths, variable name space, tolerance, and a reset to the defaults.

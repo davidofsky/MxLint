@@ -29,7 +29,7 @@ export const component: IComponent = {
                     caption: "Fix layout of active flow",
                     action: async () => {
                         if ((await fixActiveFlow(studioPro)) === "no-flow") {
-                            await studioPro.ui.messageBoxes.show("info", "Open a microflow or nanoflow first.");
+                            await studioPro.ui.messageBoxes.show("info", "Open a microflow, nanoflow or rule first.");
                         }
                     }
                 }
@@ -42,7 +42,7 @@ export const component: IComponent = {
 };
 
 /**
- * "Fix layout" on right-clicking a microflow or nanoflow in the App Explorer. Studio Pro (checked up to 11.12.6) only
+ * "Fix layout" on right-clicking a microflow, nanoflow or rule in the App Explorer. Studio Pro (checked up to 11.12.6) only
  * shows extension context menus in the App Explorer and on domain model entities, not in the microflow editor.
  */
 async function addContextMenus(studioPro: StudioProApi) {

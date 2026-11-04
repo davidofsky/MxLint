@@ -1,6 +1,6 @@
 import type { Microflows, Primitives } from "@mendix/extensions-api";
 
-export type FlowDocument = Microflows.Microflow | Microflows.Nanoflow;
+export type FlowDocument = Microflows.Microflow | Microflows.Nanoflow | Microflows.Rule;
 export type MfObject = Microflows.MicroflowObject;
 export type SequenceFlow = Microflows.SequenceFlow;
 export type Point = Primitives.Location;

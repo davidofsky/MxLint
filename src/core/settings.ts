@@ -45,7 +45,7 @@ export function arrowLengthFrom(origin: { $Type: string }, settings: Settings): 
     return decision ? settings.decisionArrowLength : settings.arrowLength;
 }
 
-/** File in the app directory that stores the settings, so the whole team shares them via version control. */
+/** File in the app directory that stores the settings; each developer's own (the app's .gitignore lists it). */
 export const SETTINGS_FILE = "mxlint.json";
 
 export function parseSettings(text: string | null | undefined): Settings {
