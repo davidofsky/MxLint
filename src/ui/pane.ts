@@ -30,7 +30,7 @@ export const component: IComponent = {
                 const result = await fixActiveFlow(studioPro);
                 if (result === "fixed") view.setStatus("Layout fixed", "ok");
                 else if (result === "unchanged") view.setStatus("Already tidy", "info");
-                else if (result === "no-flow") view.setStatus("Open a microflow or nanoflow first", "error");
+                else if (result === "no-flow") view.setStatus("Open a microflow, nanoflow or rule first", "error");
                 else view.setStatus("Could not fix this flow", "error");
             }
         };

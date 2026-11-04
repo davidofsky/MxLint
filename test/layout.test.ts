@@ -1207,3 +1207,32 @@ test("branches that loop back past a branch hanging down go up, so their lines c
     assert.ok(tooLate.relativeMiddlePoint.y > check.relativeMiddlePoint.y, "the other branch stays down");
     assert.deepEqual(lintFlowDocument(mf, narrow), []);
 });
+
+test("a decision's outcome past a loop with a loop inside it goes around the whole loop", () => {
+    // From a screenshot: the outcome that skips the loop ran straight through it once the loop had a loop inside it
+    // and stood taller than the row.
+    const narrow = { ...settings, arrowLength: 20, variableLabelGap: 30 };
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const split = b.decision(150, 0);
+    const outer = b.loop(500, 0, 660, 240);
+    const i1 = b.activity(100, 120, outer.objectCollection.objects);
+    const i2 = b.activity(250, 120, outer.objectCollection.objects);
+    const inner = b.loop(500, 120, 300, 200);
+    b.objects.pop(); // the inner loop belongs inside the outer one
+    outer.objectCollection.objects.push(inner);
+    const merge = b.merge(900, 0);
+    const end = b.end(1000, 0);
+    b.flow(start, split);
+    b.flow(split, outer, { caseValue: "true" });
+    b.flow(split, merge, { caseValue: "false", bezier: true });
+    b.flow(i1, i2);
+    b.flow(i2, inner);
+    b.flow(outer, merge);
+    b.flow(merge, end);
+    const mf = b.build();
+
+    fixLayout(mf, narrow);
+
+    assert.deepEqual(lintFlowDocument(mf, narrow), []);
+});

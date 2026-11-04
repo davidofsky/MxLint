@@ -282,7 +282,7 @@ export function renderPane(root: HTMLElement, settings: Settings, handlers: Pane
         div("pane",
             div("",
                 div("header", el("span", "title", "MxLint"), badge),
-                el("div", "subtitle", "Keeps microflow and nanoflow layouts tidy, and names following the conventions.")
+                el("div", "subtitle", "Keeps microflow, nanoflow and rule layouts tidy, and names following the conventions.")
             ),
             tabs,
             formatting,

@@ -45,7 +45,7 @@ interface MergeInput {
 type Size = Primitives.Size;
 
 /**
- * Lays out a microflow or nanoflow in place:
+ * Lays out a microflow, nanoflow or rule in place:
  * the happy path runs left to right, error handlers and `false` outcomes go down (or up when down is taken),
  * and every arrow gets the configured length where possible.
  */
@@ -230,10 +230,10 @@ function uTurnDepth(a: Point, b: Point, side: number, obstacles: Rect[], arrowLe
     for (const r of obstacles) {
         const [from, to] = out.y !== 0 ? [r.left, r.right] : [r.top, r.bottom];
         if (to <= low || from >= high) continue;
-        // How far beyond the line's starting edge this object reaches, in the direction the U goes.
+        // How far beyond the line's starting edge this object reaches, in the direction the U goes; also for an object
+        // standing across that edge, such as a loop on the row that is taller than the objects the line connects.
         const reach = out.y > 0 ? r.bottom - edge : out.y < 0 ? edge - r.top : out.x > 0 ? r.right - edge : edge - r.left;
-        const start = out.y > 0 ? r.top - edge : out.y < 0 ? edge - r.bottom : out.x > 0 ? r.left - edge : edge - r.right;
-        if (reach > 0 && start > -1) depth = Math.max(depth, reach + arrowLength);
+        if (reach > 0) depth = Math.max(depth, reach + arrowLength);
     }
     return depth;
 }

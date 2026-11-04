@@ -6,21 +6,22 @@ import { parseSettings, Settings, SETTINGS_FILE } from "./core/settings";
 
 export const MICROFLOW = "Microflows$Microflow";
 export const NANOFLOW = "Microflows$Nanoflow";
-export type FlowType = typeof MICROFLOW | typeof NANOFLOW;
-export const FLOW_TYPES: FlowType[] = [MICROFLOW, NANOFLOW];
+export const RULE = "Microflows$Rule";
+export type FlowType = typeof MICROFLOW | typeof NANOFLOW | typeof RULE;
+export const FLOW_TYPES: FlowType[] = [MICROFLOW, NANOFLOW, RULE];
 
 export function isFlowType(type: string | null | undefined): type is FlowType {
-    return type === MICROFLOW || type === NANOFLOW;
+    return type === MICROFLOW || type === NANOFLOW || type === RULE;
 }
 
 function modelApi(studioPro: StudioProApi, type: FlowType) {
-    return type === NANOFLOW ? studioPro.app.model.nanoflows : studioPro.app.model.microflows;
+    return type === NANOFLOW ? studioPro.app.model.nanoflows : type === RULE ? studioPro.app.model.rules : studioPro.app.model.microflows;
 }
 
 export async function loadFlow(studioPro: StudioProApi, id: string, type: FlowType): Promise<FlowDocument | null> {
-    return type === NANOFLOW
-        ? studioPro.app.model.nanoflows.load<Microflows.Nanoflow>(NANOFLOW, id)
-        : studioPro.app.model.microflows.load<Microflows.Microflow>(MICROFLOW, id);
+    if (type === NANOFLOW) return studioPro.app.model.nanoflows.load<Microflows.Nanoflow>(NANOFLOW, id);
+    if (type === RULE) return studioPro.app.model.rules.load<Microflows.Rule>(RULE, id);
+    return studioPro.app.model.microflows.load<Microflows.Microflow>(MICROFLOW, id);
 }
 
 export async function loadSettings(studioPro: StudioProApi): Promise<Settings> {
