@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.0.2
+
+Layout fixes for rows of decisions with short branches, and for decisions that start a branch.
+
+### Changed
+
+- **A branch that ends goes up when it would take the row an earlier branch needs.** On a row of decisions, a short
+  branch that ends (it reaches no merge) used to hang down. It then took the row below that an earlier branch on the same row
+  needs to get back to its merge. Those branches went far down, and their lines ran over each other into the merge. Now
+  such a branch goes up when it stands above that way back. When everything is placed, it goes back down if the spot
+  right under its decision turns out to be free. That is the case past the merge and what follows it. Elsewhere, short
+  branches still go down as usual.
+- **A decision below whose outcome goes up is entered from the left.** When a false branch starts with a decision whose
+  outcome goes up, its line ran through the decision above it. That decision now moves one place to the right, next to
+  the decision above. The false flow leaves the bottom of the decision above and enters the left side of the moved
+  decision. The merge it leads to finds its spot again. The check accepts this bend in this case only.
+
+### Fixed
+
+- **Curves no longer overshoot their corner.** Since 1.0.1, a line with one bend could run up to 17px past the merge it
+  goes into and hook back. Curves now stay within 1px of their corner. A long line cuts the corner a little more than in
+  1.0.1, and the layout keeps that space clear of objects.
+- **A branch row is lowered past an object that starts right at its line.** The line of a branch row back into a merge
+  could run along the top edge of an object below it. It then turned into a wide curve underneath. The row now moves
+  below everything that reaches to within an arrow length under the line. It then checks again for what is in the way
+  there.
+
 ## 1.0.1
 
 Layout fixes for flows with several branches that rejoin the main row.
