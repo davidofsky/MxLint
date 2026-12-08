@@ -61,6 +61,16 @@ function checkDirectionAndLength(flow: SequenceFlow, graph: Graph, origin: MfObj
         return checkLength(gap, settings, expected);
     }
 
+    // A decision below whose outcome goes up comes in from the left, moved aside so that outcome clears the origin.
+    const aside =
+        flow.originConnectionIndex === BOTTOM &&
+        flow.destinationConnectionIndex === LEFT &&
+        destination.$Type === "Microflows$ExclusiveSplit" &&
+        d.top > o.bottom &&
+        d.left > o.right &&
+        (graph.outgoing.get(destination.$ID) ?? []).some(f => f.originConnectionIndex === TOP);
+    if (aside) return [];
+
     const down = flow.originConnectionIndex === BOTTOM && flow.destinationConnectionIndex === TOP;
     const up = flow.originConnectionIndex === TOP && flow.destinationConnectionIndex === BOTTOM;
     if (!down && !up) return ["should go straight down (or up when down is not possible)."];
