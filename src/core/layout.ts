@@ -86,6 +86,8 @@ export function fixLayout(doc: FlowDocument, settings: Settings): LayoutResult {
         }
     }
     updateFlows(graph, settings, moved);
+    // Once more: a U-turn picks its side by the other lines, which may only have got their new shape after it.
+    updateFlows(graph, settings, moved);
     return { movedObjects: moved.size, warnings };
 }
 
@@ -282,7 +284,8 @@ function bestUTurn(from: MfObject, fromAt: Point, to: MfObject, toAt: Point, sid
     if (planned.clear && other.clear) {
         const crossings = (u: typeof planned) => {
             const curve = cubicPoints(u.a, u.p1, u.p2, u.b);
-            return lines.filter(line => polylinesCross(curve, line)).length;
+            // A line running right along the curve counts too: lines keep an arrow length apart, as from objects.
+            return lines.filter(line => polylinesCross(curve, line) || polylinesNear(curve, line, arrowLength)).length;
         };
         const [mine, theirs] = [crossings(planned), crossings(other)];
         if (mine !== theirs) return mine < theirs ? planned : other;
@@ -301,6 +304,38 @@ function polylinesCross(p: Point[], q: Point[]): boolean {
         }
     }
     return false;
+}
+
+/** Whether a point of `p` comes closer than `distance` to the line `q`. */
+function polylinesNear(p: Point[], q: Point[], distance: number): boolean {
+    return p.some(a => q.some((c, j) => j > 0 && pointToSegment(a, q[j - 1], c) < distance));
+}
+
+function pointToSegment(p: Point, a: Point, b: Point): number {
+    const [dx, dy] = [b.x - a.x, b.y - a.y];
+    const t = dx === 0 && dy === 0 ? 0 : Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy)));
+    return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}
+
+/**
+ * Control points for one curve along a planned route: at the turns of an S, and for an L just past its corner along
+ * both legs, so the curve hugs the corner instead of cutting it wide (with both on the corner, a long line starts to
+ * turn far before it). How far past: 0.28 x (this leg)^0.75 x (other leg)^0.25, fitted to keep the curve closest to
+ * the corner for legs of any length.
+ */
+function curveControls(route: Point[]): [Point, Point] {
+    if (route.length !== 3) return [route[1], route[route.length - 2]];
+    const [a, corner, b] = route;
+    const first = Math.hypot(corner.x - a.x, corner.y - a.y);
+    const second = Math.hypot(b.x - corner.x, b.y - corner.y);
+    if (first === 0 || second === 0) return [corner, corner];
+    const past = (leg: number, other: number) => Math.min(leg, 0.28 * leg ** 0.75 * other ** 0.25);
+    const e = past(first, second) / first;
+    const g = past(second, first) / second;
+    return [
+        { x: corner.x + (corner.x - a.x) * e, y: corner.y + (corner.y - a.y) * e },
+        { x: corner.x - (b.x - corner.x) * g, y: corner.y - (b.y - corner.y) * g }
+    ];
 }
 
 /** Points along a cubic curve from `a` to `b` with control points `p1` and `p2`. */
@@ -414,55 +449,79 @@ class Placer {
     }
 
     /**
-     * Fallback for lines that still run through an object: the branch the line comes from (from where an unhappy flow
-     * starts it, with everything only it leads to) moves down as a whole, a row at a time, as long as that leaves fewer
-     * lines running through objects and nothing overlaps. A branch is placed before the merges its lines go to, so it
-     * can end up where such a line has no way through.
+     * Fallback for lines that still run through an object, or cross each other: the branch the line comes from (from
+     * where an unhappy flow starts it, with everything only it leads to) moves as a whole, as long as that leaves fewer
+     * lines running through objects (or as many, and fewer lines crossing) and nothing overlaps. It moves down a row at a
+     * time, or flips over to the other side of its decision, straight above it (and further up a row at a time): of
+     * those, the spot with the fewest lines through objects and crossing wins, and of equal ones the shortest arrow
+     * into the branch (down when that is as short). A branch is placed before the merges its lines go to, so it can end
+     * up where such a line has no way through.
      */
     private lowerBlocksAcrossLines() {
         const flows = this.graph.flows.filter(f => this.placed.has(f.origin) && this.placed.has(f.destination));
-        const crossing = () => flows.filter(f => this.flowCrosses(f));
+        const crossing = () => {
+            const planned = flows.map(f => ({ flow: f, ...this.plannedLine(f) }));
+            const through = planned.filter(p => p.ids.length > 0);
+            const crossed = planned.flatMap((p, i) =>
+                planned
+                    .slice(i + 1)
+                    .filter(q => ![q.flow.origin, q.flow.destination].some(e => e === p.flow.origin || e === p.flow.destination) && polylinesCross(p.route, q.route))
+                    .map(q => [p.flow, q.flow])
+            );
+            // Lines closer than an arrow length to an object (or through its label) count too, as one crossing each.
+            const close = planned.filter(p => p.ids.length === 0 && this.plannedLine(p.flow, false).ids.length > 0);
+            return { through, crossed, score: through.length * flows.length * flows.length + crossed.length + close.length };
+        };
         for (let round = 0; round < 10; round++) {
-            const lines = crossing();
-            if (lines.length === 0) return;
-            let improved = false;
-            // The branch the line comes from, or else a branch it runs through, moves down.
+            const current = crossing();
+            if (current.score === 0) return;
+            // The branch the line comes from, or else a branch it runs through, moves; for lines that cross, the branch
+            // either comes from.
             const starts = new Set<string>();
-            for (const line of lines) {
-                for (const id of [line.origin, ...this.crossedBy(line)]) {
-                    const start = this.branchStart(id);
-                    if (start) starts.add(start);
-                }
+            const ids = [...current.through.flatMap(p => [p.flow.origin, ...p.ids]), ...current.crossed.flat().map(f => f.origin)];
+            for (const id of ids) {
+                const start = this.branchStart(id);
+                if (start) starts.add(start);
             }
+            const before = new Map(this.placed);
+            let best: { placed: Map<string, Point>; score: number; arrow: number } | undefined;
             for (const start of starts) {
                 const block = this.blockFrom(start);
-                const before = new Map(this.placed);
-                for (let row = 1; row <= MAX_EXTRA_ROWS && !improved; row++) {
-                    const dy = row * this.arrowLength;
+                const at = before.get(start)!;
+                const into = (this.graph.incoming.get(start) ?? []).find(f => isUnhappy(f) && before.has(f.origin));
+                const origin = into && before.get(into.origin)!;
+                const shifts: number[] = [];
+                for (let row = 1; row <= MAX_EXTRA_ROWS; row++) shifts.push(row * this.arrowLength);
+                // Over to the other side: a branch hanging straight down from its decision goes straight up instead.
+                if (into && origin && at.y > origin.y && Math.abs(at.x - origin.x) <= this.tolerance) {
+                    const up = origin.y - this.above(into.origin) - this.gap(into.origin) - this.below(start);
+                    for (let row = 0; row <= MAX_EXTRA_ROWS; row++) shifts.push(up - row * this.arrowLength - at.y);
+                }
+                for (const dy of shifts) {
                     const moved = new Map(before);
                     for (const n of block) moved.set(n, { x: before.get(n)!.x, y: before.get(n)!.y + dy });
                     this.placed = new Map([...moved].filter(([n]) => !block.has(n)));
                     const blocked = [...block].some(n => this.collides(n, moved.get(n)!));
                     this.placed = moved;
-                    if (!blocked && crossing().length < lines.length) improved = true;
-                    else this.placed = before;
+                    const score = blocked ? Infinity : crossing().score;
+                    const arrow = origin ? Math.abs(at.y + dy - origin.y) : Math.abs(dy);
+                    if (score < current.score && (!best || score < best.score || (score === best.score && arrow < best.arrow))) best = { placed: moved, score, arrow };
+                    this.placed = before;
                 }
-                if (improved) break;
             }
-            if (!improved) return;
+            if (!best) return;
+            this.placed = best.placed;
         }
     }
 
-    /** Whether a flow's line, as lineCost plans it between the placed objects, runs through something. */
-    private flowCrosses(flow: SequenceFlow): boolean {
-        return this.crossedBy(flow).length > 0;
-    }
-
-    /** The objects a flow's line, as lineCost plans it between the placed objects, really runs through. */
-    private crossedBy(flow: SequenceFlow): string[] {
-        const crossed = { ids: [] as string[], exact: true };
+    /**
+     * A flow's line as lineCost plans it between the placed objects, with the objects it really runs through (`exact`),
+     * or else those it comes closer than an arrow length to (or through whose label it runs).
+     */
+    private plannedLine(flow: SequenceFlow, exact = true): { ids: string[]; route: Point[] } {
+        const crossed: { ids: string[]; exact: boolean; route?: Point[] } = { ids: [], exact };
         this.lineCost(flow, flow.origin, this.placed.get(flow.origin)!, flow.destination, this.placed.get(flow.destination)!, 0, undefined, crossed);
-        return crossed.ids;
+        return { ids: crossed.ids, route: crossed.route ?? [] };
     }
 
     /**
@@ -879,12 +938,27 @@ class Placer {
               ? [...nearby, up, ...downwards.filter(y => !nearby.includes(y))]
               : [...downwards, up];
 
-        for (const y of candidates) {
+        // Spots the straight line from the origin can reach without running through something come first.
+        const clear = candidates.filter(y => this.columnClear(originId, p, id, y));
+        for (const y of [...clear, ...candidates.filter(y => !clear.includes(y))]) {
             if (this.tryLayout(id, { x: p.x, y }, level)) return true;
         }
         if (!force) return false;
         this.forcedPlacements++;
         return this.layoutFrom(id, { x: p.x, y: down }, true, level);
+    }
+
+    /** Whether the vertical line from an origin at `p` to `id` straight below or above it, at height `y`, passes nothing placed. */
+    private columnClear(originId: string, p: Point, id: string, y: number): boolean {
+        const line = y > p.y
+            ? [{ x: p.x, y: p.y + this.below(originId) }, { x: p.x, y: y - this.above(id) }]
+            : [{ x: p.x, y: p.y - this.above(originId) }, { x: p.x, y: y + this.below(id) }];
+        for (const [otherId, q] of this.placed) {
+            if (otherId === originId) continue;
+            const label = labelRect(this.obj(otherId), q);
+            if (routeCrosses(line, rectAt(this.obj(otherId), q)) || (label && routeCrosses(line, label))) return false;
+        }
+        return true;
     }
 
     /**
@@ -1112,7 +1186,7 @@ class Placer {
         to: Point,
         thickness = 0,
         moved?: Moved,
-        crossed?: { ids: string[]; exact: boolean }
+        crossed?: { ids: string[]; exact: boolean; route?: Point[] }
     ): number {
         const [originSide, destinationSide] =
             connectionSides(flow, classify(flow, this.graph), from, to, this.tolerance) ?? [flow.originConnectionIndex, flow.destinationConnectionIndex];
@@ -1138,6 +1212,8 @@ class Placer {
             squeezed = !u.clear;
         } else {
             route = routeBetween(a, originSide, b, destinationSide, this.arrowLength + 1);
+            // A curve with bends cuts its corners (see bezierVectors): check the curve as Studio Pro will draw it.
+            if (flow.line.$Type === "Microflows$BezierCurve" && route.length > 2) route = cubicPoints(a, ...curveControls(route), b);
             // Lines keep an arrow length of clearance from other objects, like objects in neighbouring rows do.
             margin = this.arrowLength + thickness / 2;
         }
@@ -1154,6 +1230,7 @@ class Placer {
             );
         });
         crossed?.ids.push(...hit.map(([n]) => n));
+        if (crossed) crossed.route = route;
         const crosses = hit.length > 0;
         const dx = Math.abs(to.x - from.x);
         const dy = Math.abs(to.y - from.y);
@@ -1531,8 +1608,8 @@ function bezierVectors(flow: SequenceFlow, origin: MfObject, destination: MfObje
         const u = uTurnCurve(a, b, flow.originConnectionIndex, uTurnObstacles(graph, origin, destination), settings.arrowLength);
         return [vector(a, u.p1), vector(b, u.p2)];
     }
-    const route = routeBetween(a, flow.originConnectionIndex, b, flow.destinationConnectionIndex);
-    return [vector(a, route[1]), vector(b, route[route.length - 2])];
+    const [p1, p2] = curveControls(routeBetween(a, flow.originConnectionIndex, b, flow.destinationConnectionIndex));
+    return [vector(a, p1), vector(b, p2)];
 }
 
 /** Points out of the side the line is attached to, so the curve leaves and enters perpendicular to that side. */

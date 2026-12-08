@@ -8,6 +8,7 @@ Studio Pro 11.12+ web extension that lints and fixes the layout of microflows an
 |---|---|
 | Happy flow (normal flow, `true` outcome, continuation of a branch) | Leaves the right side, enters the left side, horizontally aligned, edge-to-edge gap = arrow length. May be longer when it enters a decision whose unhappy flow drops straight into a merge |
 | Unhappy flow (error handler, `false` outcome) | Straight down (bottom → top), or straight up when down is not possible, gap = arrow length |
+| Branch whose line crosses another line or runs through an object | Moves down a row at a time, or flips to straight above its decision (further up a row at a time); of those, the spot where the fewest lines cross or run through or close past objects wins, and of equal ones the shortest arrow (down when that is as short). The arrow into it is then longer than the arrow length |
 | Short branch (`false` outcome, error handler, or enumeration / object type outcome, then at most `shortBranchActions` actions and an end event) | The flows inside it continue straight down (or up) as well, end event included. After an enumeration or object type outcome only when its first object was drawn straight below or above the decision; drawn to the side, it continues to the side. A branch that finds no room within a few rows below goes below everything else before it goes up |
 | Enumeration / inheritance outcomes | Not checked; the fixer keeps their offset from the decision |
 | Flows into a merge | Direction and length not checked (rejoins and loop-backs). A flow back to a merge further left becomes a U-turn under (or over) what is in between |
@@ -72,8 +73,8 @@ The Studio Pro extension API has no way to register keyboard shortcuts, so there
 
 The fixer keeps the start event in place, walks the happy path to the right, puts each unhappy branch below its origin
 (further down past anything in the way, and above only when nothing below fits), places merges where their lines are straightest and clear
-of other objects, lowers a branch row when its line back into a merge would pass under a loop or other object, shapes
-curved arrows along that route, and sizes loops tightly (20px padding, contents beside or below the iterator, whichever
+of other objects, lowers a branch row when its line back into a merge would pass under a loop or other object, shapes curved arrows along
+that route (hugging its corners), and sizes loops tightly (20px padding, contents beside or below the iterator, whichever
 is smaller). Parameters, annotations and enumeration outcomes keep their
 position relative to the flow.
 

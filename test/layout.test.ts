@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { Microflows } from "@mendix/extensions-api";
-import { bezierPoints, buildGraph, drawnRect, rectAt, useLabels, useTextMeasurer } from "../src/core/graph";
+import { bezierPoints, buildGraph, drawnRect, Point, rectAt, useLabels, useTextMeasurer } from "../src/core/graph";
 import { fixLayout } from "../src/core/layout";
 import { lintFlowDocument } from "../src/core/lint";
 import { DEFAULT_SETTINGS } from "../src/core/settings";
@@ -1236,3 +1237,98 @@ test("a decision's outcome past a loop with a loop inside it goes around the who
 
     assert.deepEqual(lintFlowDocument(mf, narrow), []);
 });
+
+test("a branch does not go down past something its line would run through", () => {
+    // From a screenshot: the false branch of the decision after a merge went down past the activity on the true branch
+    // of an earlier decision's branch, and its line ran straight through that activity.
+    const narrow = { ...settings, arrowLength: 20, decisionArrowLength: 50, variableLabelGap: 30 };
+    const b = new FlowBuilder();
+    const start = b.start(0, 0);
+    const d0 = b.decision(100, 0);
+    const d1 = b.decision(200, 0);
+    const d2 = b.decision(200, 100);
+    const shown = b.activity(350, 100);
+    const end1 = b.end(450, 100);
+    const other = b.activity(200, 200);
+    const end2 = b.end(300, 200);
+    const merge = b.merge(300, 0);
+    const d3 = b.decision(400, 0);
+    const done = b.activity(500, 0);
+    const end3 = b.end(600, 0);
+    const change = b.activity(400, 300);
+    const end4 = b.end(500, 300);
+    b.flow(start, d0);
+    b.flow(d0, d1, { caseValue: "true" });
+    b.flow(d0, merge, { caseValue: "false", origin: 0, destination: 0, bezier: true });
+    b.flow(d1, merge, { caseValue: "true" });
+    b.flow(d1, d2, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(d2, shown, { caseValue: "true" });
+    b.flow(shown, end1);
+    b.flow(d2, other, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(other, end2);
+    b.flow(merge, d3);
+    b.flow(d3, done, { caseValue: "true" });
+    b.flow(done, end3);
+    b.flow(d3, change, { caseValue: "false", origin: 2, destination: 0 });
+    b.flow(change, end4);
+    const mf = b.build();
+
+    fixLayout(mf, narrow);
+
+    // Up, with the earlier branch still right under its decision (moving that down instead makes its arrow too long).
+    assert.deepEqual(lintFlowDocument(mf, narrow), []);
+    assert.ok(change.relativeMiddlePoint.y < d3.relativeMiddlePoint.y, "the branch goes up");
+});
+
+/** Flows that run through an object they do not start or end at, as Studio Pro draws their lines. */
+function linesThroughObjects(mf: Microflows.Microflow): string[] {
+    const graph = buildGraph(mf);
+    const found: string[] = [];
+    for (const flow of graph.flows) {
+        const origin = graph.nodes.get(flow.origin)!.obj;
+        const destination = graph.nodes.get(flow.destination)!.obj;
+        const route = bezierPoints(flow, origin, destination);
+        for (const { obj } of graph.nodes.values()) {
+            if (obj === origin || obj === destination || obj.$Type === "Microflows$MicroflowParameter" || obj.$Type === "Microflows$Annotation") continue;
+            const r = drawnRect(obj, obj.relativeMiddlePoint);
+            const through = route.some(
+                (p, i) => i > 0 && Math.min(p.x, route[i - 1].x) < r.right - 1 && Math.max(p.x, route[i - 1].x) > r.left + 1 && Math.min(p.y, route[i - 1].y) < r.bottom - 1 && Math.max(p.y, route[i - 1].y) > r.top + 1
+            );
+            if (through) found.push(`${flow.origin} -> ${flow.destination} runs through ${obj.$ID}`);
+        }
+    }
+    return found;
+}
+
+/** Pairs of flows (not sharing an end) whose lines, as Studio Pro draws them, cross or touch (closer than 5px). */
+function crossingLines(mf: Microflows.Microflow): string[] {
+    const graph = buildGraph(mf);
+    const lines = graph.flows.map(f => ({ f, p: bezierPoints(f, graph.nodes.get(f.origin)!.obj, graph.nodes.get(f.destination)!.obj) }));
+    const turn = (a: Point, b: Point, c: Point) => Math.sign((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
+    const cross = (p: Point[], q: Point[]) =>
+        p.some((b, i) => i > 0 && q.some((d, j) => j > 0 && turn(p[i - 1], b, q[j - 1]) * turn(p[i - 1], b, d) < 0 && turn(q[j - 1], d, p[i - 1]) * turn(q[j - 1], d, b) < 0));
+    const toSegment = (p: Point, a: Point, b: Point) => {
+        const [dx, dy] = [b.x - a.x, b.y - a.y];
+        const t = dx || dy ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy))) : 0;
+        return Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy);
+    };
+    const touch = (p: Point[], q: Point[]) => p.some(a => q.some((d, j) => j > 0 && toSegment(a, q[j - 1], d) < 5));
+    const found: string[] = [];
+    lines.forEach((x, i) =>
+        lines.slice(i + 1).forEach(y => {
+            const shared = [y.f.origin, y.f.destination].some(e => e === x.f.origin || e === x.f.destination);
+            if (!shared && (cross(x.p, y.p) || touch(x.p, y.p))) found.push(`${x.f.origin} -> ${x.f.destination} crosses ${y.f.origin} -> ${y.f.destination}`);
+        })
+    );
+    return found;
+}
+
+for (const name of ["branch-past-sideways-branch", "rejoin-under-branch-rows", "rejoin-past-branch-rows"]) {
+    test(`real flow '${name}': no line runs through an object or crosses another line`, () => {
+        // Flows from screenshots, layout data only. Settings as in those apps.
+        const mf = JSON.parse(readFileSync(new URL(`../test/flows/${name}.json`, import.meta.url), "utf8")) as Microflows.Microflow;
+        fixLayout(mf, { ...DEFAULT_SETTINGS, arrowLength: 20, decisionArrowLength: 50, variableLabelGap: 30 });
+        assert.deepEqual(linesThroughObjects(mf), []);
+        assert.deepEqual(crossingLines(mf), []);
+    });
+}
