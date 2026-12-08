@@ -1323,7 +1323,7 @@ function crossingLines(mf: Microflows.Microflow): string[] {
     return found;
 }
 
-for (const name of ["branch-past-sideways-branch", "rejoin-under-branch-rows", "rejoin-past-branch-rows"]) {
+for (const name of ["branch-past-sideways-branch", "rejoin-under-branch-rows", "rejoin-past-branch-rows", "dead-end-branch-before-rejoin", "dead-ends-around-rejoin-row", "decision-below-with-outcome-up"]) {
     test(`real flow '${name}': no line runs through an object or crosses another line`, () => {
         // Flows from screenshots, layout data only. Settings as in those apps.
         const mf = JSON.parse(readFileSync(new URL(`../test/flows/${name}.json`, import.meta.url), "utf8")) as Microflows.Microflow;
@@ -1332,3 +1332,36 @@ for (const name of ["branch-past-sideways-branch", "rejoin-under-branch-rows", "
         assert.deepEqual(crossingLines(mf), []);
     });
 }
+
+test("a branch that ends goes up when an earlier branch on the row still has to go back to a merge", () => {
+    // From a screenshot: three decisions in a row; the false branches of the first two meet in a merge that leads to its
+    // own end, the third one's false branch ends. Hanging down, it took the row the other two needed.
+    const mf = JSON.parse(readFileSync(new URL("../test/flows/dead-end-branch-before-rejoin.json", import.meta.url), "utf8")) as Microflows.Microflow;
+    fixLayout(mf, { ...DEFAULT_SETTINGS, arrowLength: 20, decisionArrowLength: 50, variableLabelGap: 30 });
+    const at = (id: string) => mf.objectCollection.objects.find(o => o.$ID.startsWith(id))!.relativeMiddlePoint;
+    assert.ok(at("g0a2bf").y < at("gd4f73").y, "the branch that ends goes up");
+    assert.ok(at("gac1d1").y > at("g4bdb1").y && at("gac1d1").y - at("g4bdb1").y <= 30 + 50 + 30, "the second branch stays right under its decision");
+});
+
+test("only the branches that end right above an earlier branch's way back to its merge go up", () => {
+    // From a screenshot: more decisions with branches that end after the ones above. Only those over the merge and what
+    // follows it go up; the ones further along go down as usual.
+    const mf = JSON.parse(readFileSync(new URL("../test/flows/dead-ends-around-rejoin-row.json", import.meta.url), "utf8")) as Microflows.Microflow;
+    fixLayout(mf, { ...DEFAULT_SETTINGS, arrowLength: 20, decisionArrowLength: 50, variableLabelGap: 30 });
+    const at = (id: string) => mf.objectCollection.objects.find(o => o.$ID.startsWith(id))!.relativeMiddlePoint;
+    for (const [decision, first] of [["gce1f4", "g3e426"], ["gc1790", "g896d7"]]) assert.ok(at(first).y < at(decision).y, `${first} goes up`);
+    for (const [decision, first] of [["gd4f73", "g0a2bf"], ["g9d0e6", "g22320"], ["geb539", "g16b29"]]) assert.ok(at(first).y > at(decision).y, `${first} goes down`);
+});
+
+test("a decision below whose outcome goes up moves aside and is entered from the left", () => {
+    // From a screenshot: a false branch starts with a decision whose false outcome goes up to a merge on the row above;
+    // straight below its origin, that line ran through the origin.
+    const mf = JSON.parse(readFileSync(new URL("../test/flows/decision-below-with-outcome-up.json", import.meta.url), "utf8")) as Microflows.Microflow;
+    const settings = { ...DEFAULT_SETTINGS, arrowLength: 20, decisionArrowLength: 50, variableLabelGap: 30 };
+    fixLayout(mf, settings);
+    const at = (id: string) => mf.objectCollection.objects.find(o => o.$ID.startsWith(id))!.relativeMiddlePoint;
+    assert.ok(at("g6753a").x > at("geb539").x && at("g6753a").y > at("geb539").y, "the decision moves to the right, below");
+    const into = (mf.flows as Microflows.SequenceFlow[]).find(f => f.origin.startsWith("geb539") && f.destination.startsWith("g6753a"))!;
+    assert.deepEqual([into.originConnectionIndex, into.destinationConnectionIndex], [2, 3], "out of the bottom, into the left side");
+    assert.deepEqual(lintFlowDocument(mf, settings).filter(v => v.elementId === into.$ID), []);
+});

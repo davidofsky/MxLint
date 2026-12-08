@@ -318,10 +318,10 @@ function pointToSegment(p: Point, a: Point, b: Point): number {
 }
 
 /**
- * Control points for one curve along a planned route: at the turns of an S, and for an L just past its corner along
+ * Control points for one curve along a planned route: at the turns of an S, and for an L a little past its corner along
  * both legs, so the curve hugs the corner instead of cutting it wide (with both on the corner, a long line starts to
- * turn far before it). How far past: 0.28 x (this leg)^0.75 x (other leg)^0.25, fitted to keep the curve closest to
- * the corner for legs of any length.
+ * turn far before it). How far past: 1.1 x leg^0.6, fitted so the curve cuts the corner as little as it can while it
+ * never runs visibly past it (at most 1px beyond the merge it goes into, or below its row).
  */
 function curveControls(route: Point[]): [Point, Point] {
     if (route.length !== 3) return [route[1], route[route.length - 2]];
@@ -329,9 +329,9 @@ function curveControls(route: Point[]): [Point, Point] {
     const first = Math.hypot(corner.x - a.x, corner.y - a.y);
     const second = Math.hypot(b.x - corner.x, b.y - corner.y);
     if (first === 0 || second === 0) return [corner, corner];
-    const past = (leg: number, other: number) => Math.min(leg, 0.28 * leg ** 0.75 * other ** 0.25);
-    const e = past(first, second) / first;
-    const g = past(second, first) / second;
+    const past = (leg: number) => Math.min(leg, 1.1 * leg ** 0.6);
+    const e = past(first) / first;
+    const g = past(second) / second;
     return [
         { x: corner.x + (corner.x - a.x) * e, y: corner.y + (corner.y - a.y) * e },
         { x: corner.x - (b.x - corner.x) * g, y: corner.y - (b.y - corner.y) * g }
@@ -445,7 +445,9 @@ class Placer {
         }
         this.replaceConnectingMerges();
         this.lowerBranchesUnderObstacles();
+        this.dropDeadEndsBackDown();
         this.lowerBlocksAcrossLines();
+        this.sidestepUpOutcomes();
     }
 
     /**
@@ -458,20 +460,7 @@ class Placer {
      * up where such a line has no way through.
      */
     private lowerBlocksAcrossLines() {
-        const flows = this.graph.flows.filter(f => this.placed.has(f.origin) && this.placed.has(f.destination));
-        const crossing = () => {
-            const planned = flows.map(f => ({ flow: f, ...this.plannedLine(f) }));
-            const through = planned.filter(p => p.ids.length > 0);
-            const crossed = planned.flatMap((p, i) =>
-                planned
-                    .slice(i + 1)
-                    .filter(q => ![q.flow.origin, q.flow.destination].some(e => e === p.flow.origin || e === p.flow.destination) && polylinesCross(p.route, q.route))
-                    .map(q => [p.flow, q.flow])
-            );
-            // Lines closer than an arrow length to an object (or through its label) count too, as one crossing each.
-            const close = planned.filter(p => p.ids.length === 0 && this.plannedLine(p.flow, false).ids.length > 0);
-            return { through, crossed, score: through.length * flows.length * flows.length + crossed.length + close.length };
-        };
+        const crossing = () => this.lineTrouble();
         for (let round = 0; round < 10; round++) {
             const current = crossing();
             if (current.score === 0) return;
@@ -511,6 +500,82 @@ class Placer {
             }
             if (!best) return;
             this.placed = best.placed;
+        }
+    }
+
+    /**
+     * A decision straight below what its unhappy flow comes from, with an outcome that goes up through that: the
+     * decision (with everything only it leads to) moves right, next to it, and the unhappy flow comes in from the left.
+     * Only when nothing overlaps and fewer lines are in trouble.
+     */
+    private sidestepUpOutcomes() {
+        for (const flow of this.graph.flows) {
+            if (!isUnhappy(flow) || this.obj(flow.destination).$Type !== "Microflows$ExclusiveSplit") continue;
+            const o = this.placed.get(flow.origin);
+            const d = this.placed.get(flow.destination);
+            if (!o || !d || d.y <= o.y || Math.abs(d.x - o.x) > this.tolerance) continue;
+            const upThrough = (this.graph.outgoing.get(flow.destination) ?? []).some(
+                f => this.placed.has(f.destination) && this.plannedLine(f).ids.includes(flow.origin)
+            );
+            if (!upThrough) continue;
+            const before = this.snapshot();
+            const trouble = this.lineTrouble().score;
+            const block = this.blockFrom(flow.destination);
+            const dx = o.x + this.across(flow.origin, flow.destination) - d.x;
+            const moved = new Map(this.placed);
+            for (const n of block) moved.set(n, { x: this.placed.get(n)!.x + dx, y: this.placed.get(n)!.y });
+            this.placed = new Map([...moved].filter(([n]) => !block.has(n)));
+            const blocked = [...block].some(n => this.collides(n, moved.get(n)!));
+            this.placed = moved;
+            if (!blocked) {
+                // The merges the moved objects go into find their spot again, with what follows them.
+                const merges = [...block].flatMap(n => (this.graph.outgoing.get(n) ?? []).map(f => f.destination)).filter(m => !block.has(m) && this.obj(m).$Type === MERGE);
+                for (const m of new Set(merges)) {
+                    const after = this.blockFrom(m);
+                    for (const n of after) this.placed.delete(n);
+                    this.placeMerge(m);
+                }
+            }
+            if (blocked || this.forcedPlacements > before.forced || this.lineTrouble().score >= trouble) this.restore(before);
+        }
+    }
+
+    /**
+     * Lines, as lineCost plans them between the placed objects, that run through an object and pairs that cross each
+     * other, with a score: lines through objects weigh more than any number of crossings; a line closer than an arrow
+     * length to an object (or through its label) counts as one crossing.
+     */
+    private lineTrouble() {
+        const flows = this.graph.flows.filter(f => this.placed.has(f.origin) && this.placed.has(f.destination));
+        const planned = flows.map(f => ({ flow: f, ...this.plannedLine(f) }));
+        const through = planned.filter(p => p.ids.length > 0);
+        const crossed = planned.flatMap((p, i) =>
+            planned
+                .slice(i + 1)
+                .filter(q => ![q.flow.origin, q.flow.destination].some(e => e === p.flow.origin || e === p.flow.destination) && polylinesCross(p.route, q.route))
+                .map(q => [p.flow, q.flow])
+        );
+        const close = planned.filter(p => p.ids.length === 0 && this.plannedLine(p.flow, false).ids.length > 0);
+        return { through, crossed, score: through.length * flows.length * flows.length + crossed.length + close.length };
+    }
+
+    /**
+     * Branches that went up to leave the row below free for an earlier branch's way back to its merge (see
+     * inWayOfEarlierRejoin) go back down, right under their decision, where that turns out to be free: the merge and
+     * what follows it only take a few places on that row. Only when that leaves no more lines in trouble.
+     */
+    private dropDeadEndsBackDown() {
+        for (const [start, originId] of this.upForRejoin) {
+            const p = this.placed.get(originId);
+            const at = this.placed.get(start);
+            if (!p || !at || at.y >= p.y) continue;
+            const before = this.snapshot();
+            const score = this.lineTrouble().score;
+            const block = this.blockFrom(start);
+            for (const n of block) this.placed.delete(n);
+            const down = { x: p.x, y: p.y + this.below(originId) + this.gap(originId) + this.above(start) };
+            const placed = this.tryLayout(start, down, this.levels.get(start) ?? 0);
+            if (!placed || [...block].some(n => !this.placed.has(n)) || this.lineTrouble().score > score) this.restore(before);
         }
     }
 
@@ -580,12 +645,19 @@ class Placer {
                 if (row.length === 0 || hasCustomOutcomes) continue;
                 const lineLeft = o.x + this.right(flow.origin);
                 const lineRight = m.x;
+                // Below everything that reaches up to within an arrow length under the line, again for what then is in the way.
                 let neededY = o.y;
-                for (const [n, q] of this.placed) {
-                    if (n === mergeId || row.includes(n)) continue;
-                    const r = spacingRect(this.obj(n), q, this.variableLabelGap);
-                    if (r.right <= lineLeft || r.left >= lineRight || r.top >= o.y) continue;
-                    neededY = Math.max(neededY, r.bottom + this.arrowLength);
+                for (let changed = true; changed; ) {
+                    changed = false;
+                    for (const [n, q] of this.placed) {
+                        if (n === mergeId || row.includes(n)) continue;
+                        const r = spacingRect(this.obj(n), q, this.variableLabelGap);
+                        if (r.right <= lineLeft || r.left >= lineRight || r.top >= neededY + this.arrowLength) continue;
+                        if (r.bottom + this.arrowLength > neededY + 0.5) {
+                            neededY = r.bottom + this.arrowLength;
+                            changed = true;
+                        }
+                    }
                 }
                 if (neededY <= o.y + 0.5) continue;
                 const shift = neededY - o.y;
@@ -675,6 +747,9 @@ class Placer {
     /** Branches that go up first: they were in the way of a branch placed after them (see placeOutgoing). */
     private upFirst = new Set<string>();
 
+    /** Branches (their first object) that went up for an earlier branch's way back to its merge, with their decision. */
+    private upForRejoin = new Map<string, string>();
+
     private placeOutgoingOnce(id: string, p: Point, force: boolean, level: number): boolean {
         const forward: SequenceFlow[] = [];
         const branches: SequenceFlow[] = [];
@@ -721,8 +796,10 @@ class Placer {
             const preferUp =
                 (isBranchEnd(flow, this.graph) && into !== undefined && (this.placed.get(into.origin)?.y ?? p.y) > p.y) ||
                 this.loopsBackOverBranch(id, flow) ||
+                this.inWayOfEarlierRejoin(id, flow) ||
                 this.upFirst.has(flow.destination);
             if (!this.placeBranch(id, p, flow.destination, force, level + 1, preferUp, drawnUp)) return false;
+            if (this.inWayOfEarlierRejoin(id, flow) && (this.placed.get(flow.destination)?.y ?? p.y) < p.y) this.upForRejoin.set(flow.destination, id);
         }
         for (const flow of custom) {
             if (!this.placeCustom(id, p, flow.destination, force, level + 1)) return false;
@@ -892,6 +969,33 @@ class Placer {
      * would cross that branch's line, so it goes up instead and loops back over the top. Branches that loop back to the
      * same place go up alike, so they do not count.
      */
+    /**
+     * Whether a branch that ends (it reaches no merge) would hang down in the way of a branch from earlier on the row
+     * that still has to go back to a merge not on the row after this decision: that branch's line, and the merge with
+     * what follows it, need the row below. Such a dead-end branch goes up instead.
+     */
+    private inWayOfEarlierRejoin(originId: string, branch: SequenceFlow): boolean {
+        if (!isUnhappy(branch)) return false;
+        const own = this.reachableFrom(branch.destination);
+        if ([...own].some(n => this.obj(n).$Type === MERGE)) return false;
+        const at = this.placed.get(originId)!;
+        const after = this.reachableFrom(originId);
+        // Back along the row, to where it starts.
+        const seen = new Set<string>([originId]);
+        for (let current = originId; ; ) {
+            const into = (this.graph.incoming.get(current) ?? []).filter(f => !isUnhappy(f) && !isCustomCase(f) && this.ids.has(f.origin));
+            const along = into.find(f => this.placed.has(f.origin) && Math.abs(this.placed.get(f.origin)!.y - at.y) <= this.tolerance);
+            if (!along || seen.has(along.origin)) return false;
+            current = along.origin;
+            seen.add(current);
+            for (const f of this.graph.outgoing.get(current) ?? []) {
+                if (!isUnhappy(f) || !this.ids.has(f.destination) || this.placed.has(f.destination)) continue;
+                const merges = [...this.reachableFrom(f.destination)].filter(n => this.obj(n).$Type === MERGE && !this.placed.has(n));
+                if (merges.some(m => !after.has(m))) return true;
+            }
+        }
+    }
+
     private loopsBackOverBranch(originId: string, branch: SequenceFlow, at = this.placed.get(originId)!): boolean {
         const target = this.loopBackTarget(originId, branch, at);
         if (!target) return false;
@@ -1627,6 +1731,8 @@ function connectionSides(flow: SequenceFlow, kind: string, o: Point, d: Point, t
         case "happy":
             return [RIGHT, LEFT];
         case "unhappy":
+            // A decision moved aside below its origin (see sidestepUpOutcomes) is entered from the left.
+            if (dy > tolerance && dx > tolerance) return [BOTTOM, LEFT];
             return dy > 0 ? [BOTTOM, TOP] : [TOP, BOTTOM];
         case "rejoin":
             // Back to a merge further left: a U-turn under (or, coming from above, over) what is in between, entering the
