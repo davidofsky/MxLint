@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 2.0.0
+
+The same as 1.0.2, for Studio Pro 11.15 and newer. Use 1.0.2 for Studio Pro 11.12 to 11.14.
 
 ### Fixed
 
