@@ -1,6 +1,6 @@
 # MxLint
 
-Studio Pro 11.12+ web extension that lints and fixes the layout of microflows and nanoflows.
+Studio Pro 11.15+ web extension that lints and fixes the layout of microflows and nanoflows.
 
 ## Rules
 

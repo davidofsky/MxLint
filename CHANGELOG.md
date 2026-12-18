@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Works in Studio Pro 11.18.** The extension used to ship its own copy of Studio Pro's model definitions from 11.12. Studio
+  Pro 11.18 no longer accepts those. The extension now uses the model that Studio Pro itself provides. It needs Studio
+  Pro 11.15 or newer.
+
 ## 1.0.2
 
 Layout fixes for rows of decisions with short branches, and for decisions that start a branch.
