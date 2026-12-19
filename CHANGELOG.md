@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.1.0
+
+The same as 1.1.0, for Studio Pro 11.15 and newer. Use 1.1.0 for Studio Pro 11.12 to 11.14.
+
+### Added
+
+- **Input parameters can be stacked above the start event.** Turn on "Fix the parameters" in the settings
+  (`fixParameters`) and the fixer puts a flow's input parameters straight above its start event, centered on it, in the
+  order they were in from top to bottom. The stack moves further up when an object of the flow stands in its way. It is off by
+  default: parameters then stay where you put them.
+
 ## 2.0.0
 
 The same as 1.0.2, for Studio Pro 11.15 and newer. Use 1.0.2 for Studio Pro 11.12 to 11.14.
