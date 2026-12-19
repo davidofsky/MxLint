@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.0
+
+Adds an option to line up input parameters. For Studio Pro 11.12 to 11.14; use 2.1.0 for Studio Pro 11.15 and newer.
+
+### Added
+
+- **Input parameters can be stacked above the start event.** Turn on "Fix the parameters" in the settings
+  (`fixParameters`) and the fixer puts a flow's input parameters straight above its start event, centered on it, in the
+  order they were in from top to bottom. The stack moves further up when an object of the flow stands in its way. It is off by
+  default: parameters then stay where you put them.
+
 ## 1.0.2
 
 Layout fixes for rows of decisions with short branches, and for decisions that start a branch.
